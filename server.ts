@@ -353,7 +353,7 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, '127.0.0.1', () => {
     console.log(`Sentinel Mentor server listening on http://localhost:${PORT}`);
   });
 }
