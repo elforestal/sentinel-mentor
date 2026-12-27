@@ -1,0 +1,6 @@
+{
+  "name": "Sentinel Mentor",
+  "description": "Real-time AI voice and text mentor for Agentic AI Security Engineers.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
