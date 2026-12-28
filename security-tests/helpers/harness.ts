@@ -37,6 +37,12 @@ export async function startTestServer(
   const stub = {
     /** The text reply starts, then never finishes. */
     chatHangs: false,
+    /** Text requests fail with this error. */
+    chatError: null as unknown,
+    /** Voice setup fails with this error. */
+    liveError: null as unknown,
+    /** Makes the newest voice session report an error after it has started. */
+    liveFails: (_err: unknown) => {},
     /** Voice setup waits for this promise. */
     liveSetup: Promise.resolve(),
     /** Makes the newest voice session send mentor speech to the server. */
@@ -51,6 +57,7 @@ export async function startTestServer(
       generateContentStream: async ({ contents, config }: StubChatRequest) => {
         calls.chat += 1;
         calls.lastChatContents = contents;
+        if (stub.chatError) throw stub.chatError;
         config.abortSignal.addEventListener('abort', () => {
           if (stub.chatHangs) calls.chatAborted += 1;
         });
@@ -72,9 +79,14 @@ export async function startTestServer(
   const stubLive = {
     live: {
       connect: async (options: {
-        callbacks: { onmessage: (message: unknown) => void };
+        callbacks: {
+          onmessage: (message: unknown) => void;
+          onerror: (err: unknown) => void;
+        };
       }) => {
         calls.liveConnect += 1;
+        if (stub.liveError) throw stub.liveError;
+        stub.liveFails = options.callbacks.onerror;
         stub.liveEvent = (serverContent) =>
           options.callbacks.onmessage({ serverContent });
         stub.mentorSpeaks = () =>

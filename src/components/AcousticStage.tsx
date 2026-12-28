@@ -285,6 +285,12 @@ export function AcousticStage({
           </>
         )}
       </div>
+
+      <p role="note" className="mt-5 max-w-sm text-xs text-slate-400 leading-relaxed">
+        Live voice goes straight to Google and cannot be masked first. Do not say
+        passwords, API keys, or Social Security numbers. Typed messages are
+        masked, but some secrets can be missed.
+      </p>
     </div>
   );
 }

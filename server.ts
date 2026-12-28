@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createSentinelServer } from './server/app.ts';
+import { hideErrorDetails } from './server/errors.ts';
 import { BIND_ADDRESS } from './server/policy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -61,6 +62,8 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+  // Must stay after every route, so it also covers the page files.
+  app.use(hideErrorDetails);
 
   server.listen(PORT, BIND_ADDRESS, () => {
     console.log(`Sentinel Mentor server listening on http://localhost:${PORT}`);

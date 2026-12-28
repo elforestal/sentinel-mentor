@@ -99,7 +99,7 @@ export async function requestJson<T>(
       throw new ApiClientError('Request cancelled.', 499, false);
     }
     throw new ApiClientError(
-      err instanceof Error ? err.message : 'Network error occurred.',
+      'Could not reach the Sentinel Mentor server. Check that it is running.',
       0,
       true
     );
@@ -176,7 +176,7 @@ export async function streamSseEvents<TEvent>(
       throw new ApiClientError('Response cancelled.', 499, false);
     }
     throw new ApiClientError(
-      err instanceof Error ? err.message : 'Streaming connection failed.',
+      'The connection to the Sentinel Mentor server failed. Please try again.',
       0,
       true
     );

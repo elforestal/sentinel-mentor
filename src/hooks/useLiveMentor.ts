@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { ApiClientError } from '../lib/apiClient.ts';
 import {
   base64ToAudioBuffer24kHz,
   computeNormalizedRms,
@@ -431,7 +432,9 @@ export function useLiveMentor() {
         };
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to initialize audio session.';
+          err instanceof ApiClientError
+            ? err.message
+            : 'Voice could not start. Check your audio device and try again.';
         const currentStore = useMentorStore.getState();
         currentStore.setLiveError(msg);
         currentStore.recordSystemEvent({

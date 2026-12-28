@@ -18,21 +18,20 @@ test.describe('Sentinel Mentor E2E Integration', () => {
     ).toBeVisible();
 
     // Real GET /api/health verification via TanStack Query
-    await expect(page.getByText('Gemini API ready')).toBeVisible({
-      timeout: 10000,
-    });
+    const healthLabel = page.getByText('API key set (not tested)', { exact: true });
+    await expect(healthLabel).toBeVisible({ timeout: 10000 });
 
     // Open Event Stream inspector and verify real health event logged
     await page.getByRole('button', { name: /Event Stream/i }).click();
     await expect(
-      page.getByText('Backend & Gemini API key verified')
+      page.getByText('Backend reachable; API key set (not tested)').first()
     ).toBeVisible();
 
     // Manual health refresh triggers real API call and stays healthy
     await page
       .getByRole('button', { name: 'Refresh backend health check' })
       .click();
-    await expect(page.getByText('Gemini API ready')).toBeVisible();
+    await expect(healthLabel).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   });

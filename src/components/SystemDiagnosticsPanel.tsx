@@ -70,7 +70,7 @@ export function SystemDiagnosticsPanel({
     }
     return {
       icon: <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />,
-      text: 'Gemini API ready',
+      text: 'API key set (not tested)',
       color: 'text-emerald-300',
     };
   })();

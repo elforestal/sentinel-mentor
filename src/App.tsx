@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Download, MessageSquare, Mic } from 'lucide-react';
+import { maskSensitiveText } from '../server/masking.ts';
 import { AcousticStage } from './components/AcousticStage.tsx';
 import { ComposerDock } from './components/ComposerDock.tsx';
 import { ConfirmActionModal } from './components/ConfirmActionModal.tsx';
@@ -83,7 +84,9 @@ export default function App() {
   };
 
   const sendMessage = async (rawText: string) => {
-    const trimmed = rawText.trim();
+    // The server masks again and does not trust this. Doing it here too keeps
+    // secrets out of the transcript on screen, Retry, and exported files.
+    const trimmed = maskSensitiveText(rawText.trim());
     if (!trimmed) return;
 
     if (

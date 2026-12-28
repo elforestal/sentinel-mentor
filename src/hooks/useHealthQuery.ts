@@ -13,7 +13,7 @@ export function useHealthQuery() {
         recordEvent({
           source: 'health',
           summary: result.configured
-            ? 'Backend & Gemini API key verified'
+            ? 'Backend reachable; API key set (not tested)'
             : 'Backend reachable; API key missing',
           detail: `GET /api/health · 200 OK`,
           severity: result.configured ? 'success' : 'warning',

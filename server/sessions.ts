@@ -8,6 +8,7 @@
 import { randomBytes } from 'crypto';
 import type { Response } from 'express';
 import { keepRecentHistory } from './limits.ts';
+import { maskSensitiveText } from './masking.ts';
 import type { Limits } from './policy.ts';
 
 const COOKIE_NAME = 'sentinel_session';
@@ -35,8 +36,21 @@ export class Conversation {
     return turn;
   }
 
+  /**
+   * Voice turns are masked here, not when stored, because a number can arrive
+   * split across transcript pieces. Google already heard the audio. This only
+   * avoids sending the same words again with later text chat.
+   */
   history(): Turn[] {
-    return this.recent(this.turns.filter((turn) => turn.text.trim().length > 0));
+    return this.recent(
+      this.turns
+        .filter((turn) => turn.text.trim().length > 0)
+        .map((turn) =>
+          turn.modality === 'voice'
+            ? { ...turn, text: maskSensitiveText(turn.text) }
+            : turn
+        )
+    );
   }
 
   /** The history plus a new user message that is not stored yet. */

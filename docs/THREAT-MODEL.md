@@ -22,6 +22,8 @@ the owner and is not reproduced here.
 | Forged mentor message sent in `/api/chat` history | T4 | **Confirmed:** accepted |
 | One 105 MB WebSocket message | T2 | **Confirmed:** server crashed |
 | Listening address of port 24678 | T7 | **Confirmed:** listens on `::` (all interfaces) |
+| Gemini daily text limit reached (seen after Control 4) | T8 | **Confirmed:** Google's raw error, with model name and plan limits, reached the browser |
+| Fake SSN typed during voice (seen after Control 4) | T9 | **Confirmed:** reached Gemini unmasked |
 
 The foreign-origin test shows that the *server* accepts any origin. Some
 browsers may separately ask the user before a website can reach localhost.
@@ -34,8 +36,8 @@ The app must not rely on that.
 | 1 | Boundary: Host, Origin, and focus area allowlists | CC6.1, CC6.6 | T1, T5, T6 | Built; automated tests pass. Owner confirmed voice and text still work. |
 | 2 | Limits, socket error handling, disconnect cleanup | A1.1 | T2, T3 | Built; automated tests pass. Owner confirmed voice, text, and Stop work and the crash test passes. |
 | 3 | Close the dev port and editor route | CC6.6 | T7 | Built; automated tests pass. Owner confirmed the port and editor checks, and that voice, text, and Stop work with `npm start`. |
-| 4 | Server-held history | CC6.1 | T4 | Built; automated tests pass. Owner's manual check pending. |
-| 5 | Data protection: masking and generic errors | C1.1 | T8, T9 | Planned |
+| 4 | Server-held history | CC6.1 | T4 | Built; automated tests pass. Owner confirmed memory, New Session, and the forged history test. |
+| 5 | Data protection: masking and generic errors | C1.1 | T8, T9 | Built; automated tests pass. Owner's manual check pending. |
 | 6 | Audit log and incident response | CC7.2, CC7.3, CC7.4 | T10 | Planned |
 
 ## Data flow
@@ -120,8 +122,9 @@ Reassess A04 and A07 before hosting the app anywhere other than localhost.
   Node behavior was confirmed with a fake value, not through the app.
 - The Gemini SDK puts the key in the live WebSocket URL. A proxy or debug tool
   that logs URLs would capture it.
-- "API key verified" in the UI means only that a key is present
-  (`src/hooks/useHealthQuery.ts:15-16`). It is not control evidence.
+- "API key verified" in the UI meant only that a key is present
+  (`src/hooks/useHealthQuery.ts:15-16`). Control 5 changed it to "API key set
+  (not tested)". It is still not control evidence.
 
 ## Third parties (CC9.2)
 
@@ -150,7 +153,15 @@ Reassess A04 and A07 before hosting the app anywhere other than localhost.
 - **Conversations are held in memory** for up to two hours after last use, and
   are lost when the server restarts.
 - **Masking** cannot protect live voice. Audio reaches Google before a
-  transcript exists. Pattern matching on text also misses some secrets.
+  transcript exists, and the live transcript on screen is not masked. Transcripts
+  are masked only when sent again with later text chat or reloaded.
+- **Masking typed text** uses patterns. It misses secrets with no known shape or
+  label, secrets split across messages, spelled-out numbers, and later words of
+  an unquoted password that contains spaces. It does not cover names, addresses,
+  card numbers, or other personal data. It sometimes masks harmless text, such
+  as an ordinary nine-digit number.
+- **Generic errors** hide the cause from the user too. The server console shows
+  only a category and status code, such as `quota (429)`.
 - **Hash-chained logs** kept on the same computer can be fully rewritten by
   someone with access to it. Stronger evidence needs a copy stored elsewhere.
 - **Prompt injection** cannot be fully prevented. A user can still type

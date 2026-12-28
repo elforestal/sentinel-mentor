@@ -18,7 +18,14 @@ import {
   parseLiveParams,
   verifyLiveClient,
 } from './boundary.ts';
+import {
+  NO_API_KEY,
+  classifyGeminiError,
+  describeGeminiError,
+  hideErrorDetails,
+} from './errors.ts';
 import { RateLimiter } from './limits.ts';
+import { maskSensitiveText } from './masking.ts';
 import { buildMentorSystemInstruction } from './mentorPrompt.ts';
 import { BLOCKED_ROUTE_PREFIX, LIMITS, type Limits } from './policy.ts';
 import { SessionStore, VoiceTranscript } from './sessions.ts';
@@ -26,46 +33,6 @@ import { SessionStore, VoiceTranscript } from './sessions.ts';
 const MINUTE_MS = 60_000;
 
 const SESSION_ENDED = 'Your session has ended. Press New Session to continue.';
-
-function extractReadableErrorMessage(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as {
-      error?: { message?: string } | string;
-      message?: string;
-    };
-    if (typeof parsed?.error === 'string') {
-      return extractReadableErrorMessage(parsed.error);
-    }
-    if (parsed?.error && typeof parsed.error === 'object' && parsed.error.message) {
-      return extractReadableErrorMessage(parsed.error.message);
-    }
-    if (parsed?.message) {
-      return extractReadableErrorMessage(parsed.message);
-    }
-  } catch {
-    // Not JSON; return trimmed string
-  }
-  return raw;
-}
-
-function formatApiError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const msg = extractReadableErrorMessage(raw);
-  if (
-    msg.includes('API_KEY_INVALID') ||
-    msg.includes('PERMISSION_DENIED') ||
-    msg.includes('403')
-  ) {
-    return 'Gemini API key is missing or invalid. Please check your key in Settings > Secrets.';
-  }
-  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
-    return 'Gemini API quota exceeded (429). Please wait a moment or check your billing quota in Settings > Secrets.';
-  }
-  if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand')) {
-    return 'The model is temporarily experiencing high demand. Please try again in a moment.';
-  }
-  return msg || 'An unexpected Gemini API error occurred.';
-}
 
 export interface GeminiClients {
   /** Each returns null when no API key is configured. */
@@ -93,6 +60,8 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     next();
   });
   app.use(express.json({ limit: limits.httpBodyBytes }));
+  // Catches unreadable request bodies. server.ts adds it again after its routes.
+  app.use(hideErrorDetails);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -126,9 +95,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
 
     const client = gemini.getChatClient();
     if (!client) {
-      res.status(500).json({
-        error: 'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.',
-      });
+      res.status(500).json({ error: NO_API_KEY });
       return;
     }
 
@@ -140,17 +107,20 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
 
     // Only these two fields are read. Any history in the request is ignored.
     const body = req.body as { text?: unknown; focusArea?: string };
-    const userText = typeof body?.text === 'string' ? body.text.trim() : '';
+    const typedText = typeof body?.text === 'string' ? body.text.trim() : '';
 
-    if (!userText) {
+    if (!typedText) {
       res.status(400).json({ error: 'A message is required.' });
       return;
     }
 
-    if (userText.length > limits.textChars) {
+    if (typedText.length > limits.textChars) {
       res.status(400).json({ error: textTooLong });
       return;
     }
+
+    // Only the masked text is used from here on.
+    const userText = maskSensitiveText(typedText);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -202,8 +172,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
       try {
         stream = await openStream();
       } catch (firstErr) {
-        const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-        if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
+        if (classifyGeminiError(firstErr) === 'busy') {
           await new Promise((resolve) => setTimeout(resolve, 900));
           stop.signal.throwIfAborted();
           stream = await openStream();
@@ -232,7 +201,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
       }
       const errorMessage = timedOut
         ? 'The reply took too long and was stopped. Please try again.'
-        : formatApiError(err);
+        : describeGeminiError(err);
       res.write(`data: ${JSON.stringify({ error: errorMessage })}\n\n`);
       res.end();
     } finally {
@@ -311,7 +280,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
 
     const liveClient = gemini.getLiveClient();
     if (!liveClient) {
-      refuse('GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.');
+      refuse(NO_API_KEY);
       return;
     }
 
@@ -409,8 +378,9 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
             });
           } else {
             markActive();
-            session.sendRealtimeInput({ text });
-            transcript.userTyped(text);
+            const maskedText = maskSensitiveText(text);
+            session.sendRealtimeInput({ text: maskedText });
+            transcript.userTyped(maskedText);
           }
         }
       } catch {
@@ -478,7 +448,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
           },
           // With no session yet, connect() fails and the catch below reports it.
           onerror: (err: unknown) => {
-            if (session) endSession(formatApiError(err));
+            if (session) endSession(describeGeminiError(err));
           },
           onclose: () => {
             if (!session) return;
@@ -509,7 +479,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
         });
       }
     } catch (err) {
-      if (!isClosing) endSession(formatApiError(err));
+      if (!isClosing) endSession(describeGeminiError(err));
     }
   });
 
