@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "security:test": "node --import tsx --test \"security-tests/**/*.test.ts\""
+    "security:test": "node --import tsx --test --test-timeout=20000 \"security-tests/**/*.test.ts\""
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
