@@ -7,6 +7,13 @@ import { FOCUS_AREAS, type FocusAreaId } from './mentorPrompt.ts';
 /** The server only ever binds to this address. */
 export const BIND_ADDRESS = '127.0.0.1';
 
+/**
+ * Control 3: DEV PORT (CC6.6). A Vite development route that opens files in
+ * your editor. Blocked by prefix, because Vite also answers names such as
+ * "/__open-in-editor.x".
+ */
+export const BLOCKED_ROUTE_PREFIX = '/__open-in-editor';
+
 /** Names a browser on this computer may use to reach the app. */
 const ALLOWED_HOSTNAMES = ['localhost', '127.0.0.1'];
 

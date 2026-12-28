@@ -32,8 +32,8 @@ The app must not rely on that.
 | # | Control | Criteria | Threats | Status |
 |---|---|---|---|---|
 | 1 | Boundary: Host, Origin, and focus area allowlists | CC6.1, CC6.6 | T1, T5, T6 | Built; automated tests pass. Owner confirmed voice and text still work. |
-| 2 | Limits, socket error handling, disconnect cleanup | A1.1 | T2, T3 | Built; automated tests pass. Owner's manual check pending. |
-| 3 | Close the dev port and editor route | CC6.6 | T7 | Planned |
+| 2 | Limits, socket error handling, disconnect cleanup | A1.1 | T2, T3 | Built; automated tests pass. Owner confirmed voice, text, and Stop work and the crash test passes. |
+| 3 | Close the dev port and editor route | CC6.6 | T7 | Built; automated tests pass. Owner's manual check pending. |
 | 4 | Server-held history | CC6.1 | T4 | Planned |
 | 5 | Data protection: masking and generic errors | C1.1 | T8, T9 | Planned |
 | 6 | Audit log and incident response | CC7.2, CC7.3, CC7.4 | T10 | Planned |
@@ -139,6 +139,8 @@ Reassess A04 and A07 before hosting the app anywhere other than localhost.
   or quota in Google's console as well.
 - **Stopping a text reply** ends this app's side of the request. Google's SDK
   documentation says the service may still finish it and charge for it.
+- **Development mode** (`npm run dev`) still serves this project's source files
+  to programs on this computer. Use `npm start` for normal use.
 - **Masking** cannot protect live voice. Audio reaches Google before a
   transcript exists. Pattern matching on text also misses some secrets.
 - **Hash-chained logs** kept on the same computer can be fully rewritten by

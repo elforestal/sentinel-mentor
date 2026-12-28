@@ -22,7 +22,8 @@ const METHODS_WITHOUT_REQUIRED_ORIGIN = new Set(['GET', 'HEAD']);
 
 type BoundaryReason = 'host_not_allowed' | 'origin_missing' | 'origin_not_allowed';
 
-function checkBoundary(
+/** Returns why a request must be refused, or null if it may continue. */
+export function checkBoundary(
   req: IncomingMessage,
   originRequired: boolean
 ): BoundaryReason | null {

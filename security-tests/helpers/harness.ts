@@ -15,8 +15,14 @@ interface StubChatRequest {
   config: { abortSignal: AbortSignal };
 }
 
-/** Pass `limits` to shorten times or lower counts. The rest stay real. */
-export async function startTestServer(limits: Partial<Limits> = {}) {
+/**
+ * Pass `limits` to shorten times or lower counts. The rest stay real. With
+ * `dev`, the real Vite development server is added, as in `npm run dev`.
+ */
+export async function startTestServer(
+  limits: Partial<Limits> = {},
+  { dev = false } = {}
+) {
   /** What the server tried to send to Gemini. */
   const calls = {
     chat: 0,
@@ -82,7 +88,7 @@ export async function startTestServer(limits: Partial<Limits> = {}) {
     },
   };
 
-  const { server } = createSentinelServer(
+  const sentinel = createSentinelServer(
     {
       getChatClient: () => stubChat,
       getLiveClient: () => stubLive,
@@ -90,6 +96,11 @@ export async function startTestServer(limits: Partial<Limits> = {}) {
     } as unknown as GeminiClients,
     { ...LIMITS, ...limits }
   );
+
+  const { server } = sentinel;
+  const vite = dev
+    ? await (await import('../../server/devServer.ts')).addDevServer(sentinel)
+    : null;
 
   // server.closeAllConnections() skips WebSockets, so track every socket.
   const sockets = new Set<net.Socket>();
@@ -111,6 +122,7 @@ export async function startTestServer(limits: Partial<Limits> = {}) {
       const closed = new Promise((resolve) => server.close(resolve));
       for (const socket of sockets) socket.destroy();
       await closed;
+      await vite?.close();
     },
   };
 }

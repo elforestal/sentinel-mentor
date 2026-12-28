@@ -11,10 +11,13 @@ export class RateLimiter {
   private used = 0;
   private windowEndsAt = 0;
 
-  constructor(
-    private readonly limit: number,
-    private readonly windowMs: number
-  ) {}
+  private readonly limit: number;
+  private readonly windowMs: number;
+
+  constructor(limit: number, windowMs: number) {
+    this.limit = limit;
+    this.windowMs = windowMs;
+  }
 
   tryUse(units = 1): boolean {
     const now = performance.now();

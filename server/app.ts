@@ -12,10 +12,15 @@ import {
   type LiveServerMessage,
   type GoogleGenAI,
 } from '@google/genai';
-import { httpBoundary, parseLiveParams, verifyLiveClient } from './boundary.ts';
+import {
+  checkBoundary,
+  httpBoundary,
+  parseLiveParams,
+  verifyLiveClient,
+} from './boundary.ts';
 import { RateLimiter, keepRecentHistory } from './limits.ts';
 import { buildMentorSystemInstruction } from './mentorPrompt.ts';
-import { LIMITS, type Limits } from './policy.ts';
+import { BLOCKED_ROUTE_PREFIX, LIMITS, type Limits } from './policy.ts';
 
 const MINUTE_MS = 60_000;
 
@@ -80,6 +85,13 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
   const app = express();
   // Must stay first: nothing is parsed or served before this check.
   app.use(httpBoundary);
+  app.use((req, res, next) => {
+    if (req.path.toLowerCase().startsWith(BLOCKED_ROUTE_PREFIX)) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: limits.httpBodyBytes }));
 
   app.get('/api/health', (_req, res) => {
@@ -211,10 +223,35 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
   const server = http.createServer(app);
 
   const wss = new WebSocketServer({
-    server,
-    path: '/api/live',
+    noServer: true,
     verifyClient: verifyLiveClient,
     maxPayload: limits.wsMaxPayloadBytes,
+  });
+
+  /** Development only: receives Vite's hot reload connections. */
+  let hotReload: http.Server | null = null;
+
+  // Every WebSocket enters here. Anything but voice or hot reload is refused.
+  server.on('upgrade', (req, socket, head) => {
+    if (req.url?.split('?')[0] === '/api/live') {
+      wss.handleUpgrade(req, socket, head, (clientWs) => {
+        wss.emit('connection', clientWs, req);
+      });
+      return;
+    }
+
+    socket.on('error', () => {});
+    // Vite pages use "vite-ping" to notice when a restarted server is back.
+    const isHotReload = ['vite-hmr', 'vite-ping'].includes(
+      req.headers['sec-websocket-protocol'] ?? ''
+    );
+    if (checkBoundary(req, true)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    } else if (hotReload && isHotReload && req.url?.split('?')[0] === '/') {
+      hotReload.emit('upgrade', req, socket, head);
+    } else {
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    }
   });
 
   const liveStartRate = new RateLimiter(limits.liveStartsPerMinute, MINUTE_MS);
@@ -443,5 +480,11 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     }
   });
 
-  return { app, server };
+  return {
+    app,
+    server,
+    setHotReload: (relay: http.Server) => {
+      hotReload = relay;
+    },
+  };
 }
