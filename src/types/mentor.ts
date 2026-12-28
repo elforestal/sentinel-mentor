@@ -154,6 +154,8 @@ export type LiveServerEvent =
   | { type: 'output_transcript'; text: string }
   | { type: 'turn_complete' }
   | { type: 'interrupted' }
+  /** One typed message was not sent. The voice session continues. */
+  | { type: 'rejected'; message: string }
   | { type: 'error'; message: string }
   | { type: 'closed' };
 

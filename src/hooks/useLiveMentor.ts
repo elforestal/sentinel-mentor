@@ -245,20 +245,12 @@ export function useLiveMentor() {
         outputAnalyser.connect(outputCtx.destination);
         outputAnalyserRef.current = outputAnalyser;
 
-        const wsUrl = liveSocketService.buildWebSocketUrl({
-          voice: store.voice,
-          focusArea: store.focusArea,
-          autoGreet: options?.autoGreet !== false,
-        });
-
-        const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
-
         const sendPcmFrame = (rawFloat32: Float32Array) => {
+          const ws = wsRef.current;
           if (
             isMutedRef.current ||
             isClosingRef.current ||
-            ws.readyState !== WebSocket.OPEN
+            ws?.readyState !== WebSocket.OPEN
           ) {
             return;
           }
@@ -313,6 +305,19 @@ export function useLiveMentor() {
           scriptNodeRef.current = scriptNode;
         }
 
+        // The user pressed Stop while the microphone was loading.
+        if (inputCtxRef.current !== inputCtx) return;
+
+        // Opened last, with no waiting before the handlers below are attached.
+        // Otherwise a fast reply from the server would be missed.
+        const wsUrl = liveSocketService.buildWebSocketUrl({
+          voice: store.voice,
+          focusArea: store.focusArea,
+          autoGreet: options?.autoGreet !== false,
+        });
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
+
         ws.onmessage = (event) => {
           const parsed = liveSocketService.parseServerEvent(event.data as string);
           if (!parsed) return;
@@ -356,7 +361,18 @@ export function useLiveMentor() {
                 severity: 'info',
               });
               break;
+            case 'rejected':
+              currentStore.setChatError(parsed.message);
+              currentStore.recordSystemEvent({
+                source: 'live-ws',
+                summary: 'Typed message not sent',
+                detail: parsed.message,
+                severity: 'warning',
+              });
+              break;
             case 'error':
+              // Close open transcript lines so the next session starts new ones.
+              currentStore.finalizeVoiceTurn('both', false);
               currentStore.setLiveError(
                 parsed.message || 'Live voice session encountered an error.'
               );
@@ -444,6 +460,7 @@ export function useLiveMentor() {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
+    useMentorStore.getState().setChatError(null, null);
     ws.send(liveSocketService.serializeFrame({ type: 'text', text }));
     useMentorStore.getState().recordSystemEvent({
       source: 'live-ws',

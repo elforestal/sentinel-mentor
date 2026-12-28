@@ -6,20 +6,55 @@ import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import { WebSocket } from 'ws';
 import { createSentinelServer, type GeminiClients } from '../../server/app.ts';
+import { LIMITS, type Limits } from '../../server/policy.ts';
 
 export const STUB_REPLY = 'STUB REPLY (not from Gemini)';
 
-export async function startTestServer() {
+interface StubChatRequest {
+  contents: { role: string; parts: { text: string }[] }[];
+  config: { abortSignal: AbortSignal };
+}
+
+/** Pass `limits` to shorten times or lower counts. The rest stay real. */
+export async function startTestServer(limits: Partial<Limits> = {}) {
   /** What the server tried to send to Gemini. */
-  const calls = { chat: 0, liveConnect: 0, liveInputs: [] as unknown[] };
+  const calls = {
+    chat: 0,
+    chatAborted: 0,
+    lastChatContents: [] as StubChatRequest['contents'],
+    liveConnect: 0,
+    liveClosed: 0,
+    liveInputs: [] as unknown[],
+  };
+
+  /** Switches that make the stub misbehave the way a slow Gemini would. */
+  const stub = {
+    /** The text reply starts, then never finishes. */
+    chatHangs: false,
+    /** Voice setup waits for this promise. */
+    liveSetup: Promise.resolve(),
+    /** Makes the newest voice session send mentor speech to the server. */
+    mentorSpeaks: () => {},
+  };
 
   // STUB: stands in for the Gemini text API.
   const stubChat = {
     models: {
-      generateContentStream: async () => {
+      generateContentStream: async ({ contents, config }: StubChatRequest) => {
         calls.chat += 1;
+        calls.lastChatContents = contents;
+        config.abortSignal.addEventListener('abort', () => {
+          if (stub.chatHangs) calls.chatAborted += 1;
+        });
         return (async function* () {
           yield { text: STUB_REPLY };
+          if (stub.chatHangs) {
+            await new Promise((_resolve, reject) => {
+              config.abortSignal.addEventListener('abort', () =>
+                reject(new Error('STUB: aborted'))
+              );
+            });
+          }
         })();
       },
     },
@@ -28,22 +63,40 @@ export async function startTestServer() {
   // STUB: stands in for the Gemini Live API.
   const stubLive = {
     live: {
-      connect: async (options: { callbacks: { onopen: () => void } }) => {
+      connect: async (options: {
+        callbacks: { onmessage: (message: unknown) => void };
+      }) => {
         calls.liveConnect += 1;
-        options.callbacks.onopen();
+        stub.mentorSpeaks = () =>
+          options.callbacks.onmessage({
+            serverContent: { outputTranscription: { text: STUB_REPLY } },
+          });
+        await stub.liveSetup;
         return {
           sendRealtimeInput: (input: unknown) => calls.liveInputs.push(input),
-          close: () => {},
+          close: () => {
+            calls.liveClosed += 1;
+          },
         };
       },
     },
   };
 
-  const { server } = createSentinelServer({
-    getChatClient: () => stubChat,
-    getLiveClient: () => stubLive,
-    isConfigured: () => true,
-  } as unknown as GeminiClients);
+  const { server } = createSentinelServer(
+    {
+      getChatClient: () => stubChat,
+      getLiveClient: () => stubLive,
+      isConfigured: () => true,
+    } as unknown as GeminiClients,
+    { ...LIMITS, ...limits }
+  );
+
+  // server.closeAllConnections() skips WebSockets, so track every socket.
+  const sockets = new Set<net.Socket>();
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -51,11 +104,13 @@ export async function startTestServer() {
   return {
     port,
     calls,
+    stub,
     host: `localhost:${port}`,
     origin: `http://localhost:${port}`,
     stop: async () => {
-      server.closeAllConnections();
-      await new Promise((resolve) => server.close(resolve));
+      const closed = new Promise((resolve) => server.close(resolve));
+      for (const socket of sockets) socket.destroy();
+      await closed;
     },
   };
 }
@@ -124,6 +179,45 @@ export function openLive(
     });
     ws.on('error', reject);
   });
+}
+
+/** Waits until `check` is true, or fails after two seconds. */
+export async function waitUntil(check: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+interface ServerEvent {
+  type: string;
+  message?: string;
+}
+
+/** A voice connection with a valid Host and Origin that stays open. */
+export async function connectLive(app: { port: number; host: string; origin: string }) {
+  const events: ServerEvent[] = [];
+  const state = { closeCode: null as number | null };
+  const ws = new WebSocket(`ws://127.0.0.1:${app.port}/api/live?greet=0`, {
+    headers: { Host: app.host, Origin: app.origin },
+  });
+  ws.on('message', (data) => events.push(JSON.parse(data.toString())));
+  ws.on('close', (code) => (state.closeCode = code));
+  await new Promise((resolve, reject) => {
+    ws.on('open', resolve);
+    ws.on('error', reject);
+  });
+  return {
+    ws,
+    events,
+    state,
+    send: (frame: unknown) => ws.send(JSON.stringify(frame)),
+    find: (type: string) => events.find((event) => event.type === type),
+    waitFor: (type: string) =>
+      waitUntil(() => events.some((event) => event.type === type), type),
+    waitForClose: () => waitUntil(() => state.closeCode !== null, 'socket close'),
+  };
 }
 
 /** Writes raw bytes, for headers that normal clients refuse to send. */

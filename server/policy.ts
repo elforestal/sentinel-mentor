@@ -16,6 +16,43 @@ export const DEFAULT_VOICE = 'Charon';
 const ALLOWED_FOCUS_AREAS = new Set<string>(FOCUS_AREAS.map((area) => area.id));
 export const DEFAULT_FOCUS_AREA: FocusAreaId = 'general';
 
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const KB = 1024;
+
+/** Control 2: LIMITS (A1.1). Counts apply to the whole server, not per user. */
+export const LIMITS = {
+  /** Newest typed message, on both the HTTP and voice paths. */
+  textChars: 4_000,
+
+  // Text chat
+  httpBodyBytes: 1024 * KB,
+  /** Only the most recent history is sent to Gemini. Older turns are dropped. */
+  historyMessages: 100,
+  historyChars: 100_000,
+  chatRequestsPerMinute: 20,
+  chatConcurrent: 3,
+  chatMaxMs: 1 * MINUTE,
+
+  // Voice sessions
+  liveConcurrent: 2,
+  liveStartsPerMinute: 10,
+  liveSetupMs: 15 * SECOND,
+  liveSessionMs: 30 * MINUTE,
+  /** Time with no speech, typing, or mentor output. Silent audio is not activity. */
+  liveIdleMs: 5 * MINUTE,
+  liveTextPerMinute: 20,
+
+  // Voice messages. The browser normally sends 125 frames a second of 370
+  // bytes (46 KB). Its fallback recorder sends 4 a second of about 11 KB. The
+  // 10 second totals leave room for a paused tab to catch up.
+  wsMaxPayloadBytes: 32 * KB,
+  liveFramesPer10s: 2_000,
+  liveBytesPer10s: 900_000,
+};
+
+export type Limits = typeof LIMITS;
+
 /** Exact match only, so "localhost.evil.example" and "localhost:9999" fail. */
 export function isAllowedHost(host: string | undefined, port: number): boolean {
   if (!host) return false;

@@ -13,7 +13,11 @@ import {
   type GoogleGenAI,
 } from '@google/genai';
 import { httpBoundary, parseLiveParams, verifyLiveClient } from './boundary.ts';
+import { RateLimiter, keepRecentHistory } from './limits.ts';
 import { buildMentorSystemInstruction } from './mentorPrompt.ts';
+import { LIMITS, type Limits } from './policy.ts';
+
+const MINUTE_MS = 60_000;
 
 interface ChatTurnInput {
   role: 'user' | 'model';
@@ -67,11 +71,16 @@ export interface GeminiClients {
   isConfigured: () => boolean;
 }
 
-export function createSentinelServer(gemini: GeminiClients) {
+/** `limits` is a parameter only so tests can use short times. */
+export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIMITS) {
+  const textTooLong = `Message is too long. The limit is ${limits.textChars} characters.`;
+  const chatRate = new RateLimiter(limits.chatRequestsPerMinute, MINUTE_MS);
+  let activeChats = 0;
+
   const app = express();
   // Must stay first: nothing is parsed or served before this check.
   app.use(httpBoundary);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: limits.httpBodyBytes }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -81,6 +90,13 @@ export function createSentinelServer(gemini: GeminiClients) {
   });
 
   app.post('/api/chat', async (req, res) => {
+    if (!chatRate.tryUse() || activeChats >= limits.chatConcurrent) {
+      res.status(429).json({
+        error: 'Too many messages. Please wait a minute and try again.',
+      });
+      return;
+    }
+
     const client = gemini.getChatClient();
     if (!client) {
       res.status(500).json({
@@ -108,12 +124,33 @@ export function createSentinelServer(gemini: GeminiClients) {
       return;
     }
 
+    if (validMessages[validMessages.length - 1].text.length > limits.textChars) {
+      res.status(400).json({ error: textTooLong });
+      return;
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
 
+    // Stops our side of the Gemini request when the browser leaves or time runs
+    // out. Google may still finish the reply and bill for it.
+    const stop = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop.abort();
+    }, limits.chatMaxMs);
+    res.on('close', () => stop.abort());
+    res.on('error', () => stop.abort());
+    activeChats += 1;
+
     try {
-      const contents = validMessages.map((m) => ({
+      const contents = keepRecentHistory(
+        validMessages,
+        limits.historyMessages,
+        limits.historyChars
+      ).map((m) => ({
         role: m.role,
         parts: [{ text: m.text }],
       }));
@@ -123,6 +160,7 @@ export function createSentinelServer(gemini: GeminiClients) {
           model: 'gemini-4-hydrogen',
           contents,
           config: {
+            abortSignal: stop.signal,
             systemInstruction: buildMentorSystemInstruction({
               mode: 'text',
               focusArea: body.focusArea,
@@ -140,6 +178,7 @@ export function createSentinelServer(gemini: GeminiClients) {
         const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
         if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
           await new Promise((resolve) => setTimeout(resolve, 900));
+          stop.signal.throwIfAborted();
           stream = await openStream();
         } else {
           throw firstErr;
@@ -147,6 +186,7 @@ export function createSentinelServer(gemini: GeminiClients) {
       }
 
       for await (const chunk of stream) {
+        stop.signal.throwIfAborted();
         const text = chunk.text;
         if (text) {
           res.write(`data: ${JSON.stringify({ text })}\n\n`);
@@ -156,9 +196,15 @@ export function createSentinelServer(gemini: GeminiClients) {
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (err) {
-      const errorMessage = formatApiError(err);
+      if (res.destroyed) return; // The browser has gone; nobody to tell.
+      const errorMessage = timedOut
+        ? 'The reply took too long and was stopped. Please try again.'
+        : formatApiError(err);
       res.write(`data: ${JSON.stringify({ error: errorMessage })}\n\n`);
       res.end();
+    } finally {
+      clearTimeout(timer);
+      activeChats -= 1;
     }
   });
 
@@ -168,18 +214,39 @@ export function createSentinelServer(gemini: GeminiClients) {
     server,
     path: '/api/live',
     verifyClient: verifyLiveClient,
+    maxPayload: limits.wsMaxPayloadBytes,
   });
 
+  const liveStartRate = new RateLimiter(limits.liveStartsPerMinute, MINUTE_MS);
+  let activeLiveSessions = 0;
+
   wss.on('connection', async (clientWs, req) => {
+    // Must stay first. Without a listener, one oversized message would crash
+    // the whole server. ws then closes the socket, which runs teardown below.
+    clientWs.on('error', () => {});
+
+    const sendToClient = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+    const refuse = (message: string) => {
+      sendToClient({ type: 'error', message });
+      clientWs.close();
+    };
+
+    if (!liveStartRate.tryUse()) {
+      refuse('Too many voice sessions started. Please wait a minute and try again.');
+      return;
+    }
+    if (activeLiveSessions >= limits.liveConcurrent) {
+      refuse('Too many voice sessions are open. Close one and try again.');
+      return;
+    }
+
     const liveClient = gemini.getLiveClient();
     if (!liveClient) {
-      clientWs.send(
-        JSON.stringify({
-          type: 'error',
-          message: 'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.',
-        })
-      );
-      clientWs.close();
+      refuse('GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.');
       return;
     }
 
@@ -193,15 +260,100 @@ export function createSentinelServer(gemini: GeminiClients) {
 
     let session: Awaited<ReturnType<typeof liveClient.live.connect>> | null = null;
     let isClosing = false;
+    let idleTimer: NodeJS.Timeout | undefined;
+    const textRate = new RateLimiter(limits.liveTextPerMinute, MINUTE_MS);
+    const frameRate = new RateLimiter(limits.liveFramesPer10s, 10_000);
+    const byteRate = new RateLimiter(limits.liveBytesPer10s, 10_000);
+    activeLiveSessions += 1;
 
-    const sendToClient = (payload: Record<string, unknown>) => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify(payload));
+    /** Frees everything at once, without waiting for the browser to respond. */
+    const teardown = () => {
+      if (isClosing) return;
+      isClosing = true;
+      activeLiveSessions -= 1;
+      clearTimeout(setupTimer);
+      clearTimeout(sessionTimer);
+      clearTimeout(idleTimer);
+      try {
+        session?.close();
+      } catch {
+        // Ignore close errors
       }
+      session = null;
+    };
+    const endSession = (message: string) => {
+      sendToClient({ type: 'error', message });
+      teardown();
+      clientWs.close();
+    };
+    const markActive = () => {
+      if (isClosing) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(
+        () => endSession('Voice session ended because it was idle. Start again to continue.'),
+        limits.liveIdleMs
+      );
     };
 
+    const setupTimer = setTimeout(
+      () => endSession('The voice mentor took too long to connect. Please try again.'),
+      limits.liveSetupMs
+    );
+    const sessionTimer = setTimeout(
+      () => endSession('Voice session reached its time limit. Start again to continue.'),
+      limits.liveSessionMs
+    );
+
+    // Attached before Gemini setup, so a tab that closes early is noticed.
+    clientWs.on('close', teardown);
+    clientWs.on('message', (rawData) => {
+      if (isClosing) return;
+      const raw = rawData.toString();
+      if (!frameRate.tryUse() || !byteRate.tryUse(raw.length)) {
+        endSession('Voice session ended because too much data was sent.');
+        return;
+      }
+      try {
+        const msg = JSON.parse(raw) as {
+          type?: string;
+          data?: string;
+          text?: string;
+        };
+
+        if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
+          session?.sendRealtimeInput({
+            audio: {
+              data: msg.data,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          const text = msg.text.trim();
+          // "rejected" tells the browser without ending the voice session.
+          if (!session) {
+            sendToClient({
+              type: 'rejected',
+              message: 'Message not sent. The voice mentor is still connecting.',
+            });
+          } else if (text.length > limits.textChars) {
+            sendToClient({ type: 'rejected', message: textTooLong });
+          } else if (!textRate.tryUse()) {
+            sendToClient({
+              type: 'rejected',
+              message: 'Message not sent. Please wait a minute and try again.',
+            });
+          } else {
+            markActive();
+            session.sendRealtimeInput({ text });
+          }
+        }
+      } catch {
+        // Ignore malformed client frames
+      }
+    });
+
     try {
-      session = await liveClient.live.connect({
+      const opened = await liveClient.live.connect({
         model: 'gemini-4-live',
         config: {
           responseModalities: [Modality.AUDIO],
@@ -218,12 +370,10 @@ export function createSentinelServer(gemini: GeminiClients) {
           }),
         },
         callbacks: {
-          onopen: () => {
-            sendToClient({ type: 'ready' });
-          },
           onmessage: (message: LiveServerMessage) => {
             const content = message.serverContent;
-            if (!content) return;
+            if (!content || isClosing) return;
+            markActive();
 
             if (content.inputTranscription?.text) {
               sendToClient({
@@ -256,25 +406,32 @@ export function createSentinelServer(gemini: GeminiClients) {
               sendToClient({ type: 'turn_complete' });
             }
           },
+          // With no session yet, connect() fails and the catch below reports it.
           onerror: (err: unknown) => {
-            if (!isClosing) {
-              sendToClient({
-                type: 'error',
-                message: formatApiError(err),
-              });
-            }
+            if (session) endSession(formatApiError(err));
           },
           onclose: () => {
-            if (!isClosing && clientWs.readyState === WebSocket.OPEN) {
-              sendToClient({ type: 'closed' });
-              clientWs.close();
-            }
+            if (!session) return;
+            sendToClient({ type: 'closed' });
+            teardown();
+            clientWs.close();
           },
         },
       });
 
-      if (autoGreet && session) {
-        session.sendRealtimeInput({
+      // The browser may have left while Gemini was connecting.
+      if (isClosing) {
+        opened.close();
+        return;
+      }
+      session = opened;
+      clearTimeout(setupTimer);
+      markActive();
+      // Sent only now, because Gemini cannot accept messages before this point.
+      sendToClient({ type: 'ready' });
+
+      if (autoGreet) {
+        opened.sendRealtimeInput({
           text:
             focusArea && focusArea !== 'general'
               ? `The engineer just joined this voice mentorship session focused on ${focusArea}. Greet them briefly in 2 sentences and ask an opening question or scenario prompt.`
@@ -282,49 +439,8 @@ export function createSentinelServer(gemini: GeminiClients) {
         });
       }
     } catch (err) {
-      sendToClient({
-        type: 'error',
-        message: formatApiError(err),
-      });
-      clientWs.close();
-      return;
+      if (!isClosing) endSession(formatApiError(err));
     }
-
-    clientWs.on('message', (rawData) => {
-      if (!session || isClosing) return;
-      try {
-        const msg = JSON.parse(rawData.toString()) as {
-          type?: string;
-          data?: string;
-          text?: string;
-        };
-
-        if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
-          session.sendRealtimeInput({
-            audio: {
-              data: msg.data,
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-        } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
-          session.sendRealtimeInput({
-            text: msg.text.trim(),
-          });
-        }
-      } catch {
-        // Ignore malformed client frames
-      }
-    });
-
-    clientWs.on('close', () => {
-      isClosing = true;
-      try {
-        session?.close();
-      } catch {
-        // Ignore close errors
-      }
-      session = null;
-    });
   });
 
   return { app, server };
