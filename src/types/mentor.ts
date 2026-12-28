@@ -131,14 +131,23 @@ export interface HealthWithMetrics extends HealthResponse {
   checkedAt: string;
 }
 
-export interface ChatTurnInput {
-  role: 'user' | 'model';
+/** Only the new message. The server holds the history. */
+export interface ChatStreamRequest {
   text: string;
+  focusArea: FocusAreaId;
 }
 
-export interface ChatStreamRequest {
-  messages: ChatTurnInput[];
-  focusArea: FocusAreaId;
+/** One turn of the conversation the server is holding. */
+export interface StoredTurn {
+  role: 'user' | 'model';
+  text: string;
+  modality: ConversationModality;
+  /** Time the turn started, in milliseconds. */
+  at: number;
+}
+
+export interface SessionResponse {
+  messages: StoredTurn[];
 }
 
 export interface ChatSseEvent {

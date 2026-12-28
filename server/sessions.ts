@@ -1,0 +1,154 @@
+/**
+ * Control 4: SERVER-HELD HISTORY (CC6.1).
+ *
+ * The server keeps each conversation in memory and finds it by a random ID in
+ * a cookie that page scripts cannot read. The browser never sends history, so
+ * it cannot invent past mentor messages. Nothing is written to disk.
+ */
+import { randomBytes } from 'crypto';
+import type { Response } from 'express';
+import { keepRecentHistory } from './limits.ts';
+import type { Limits } from './policy.ts';
+
+const COOKIE_NAME = 'sentinel_session';
+
+export interface Turn {
+  role: 'user' | 'model';
+  text: string;
+  modality: 'text' | 'voice';
+  /** Time the turn started, in milliseconds. */
+  at: number;
+}
+
+export class Conversation {
+  private turns: Turn[] = [];
+  private readonly limits: Limits;
+
+  constructor(limits: Limits) {
+    this.limits = limits;
+  }
+
+  /** Returns the stored turn, so a voice transcript can grow as it arrives. */
+  add(role: Turn['role'], text: string, modality: Turn['modality']): Turn {
+    const turn: Turn = { role, text, modality, at: Date.now() };
+    this.turns = this.recent([...this.turns, turn]);
+    return turn;
+  }
+
+  history(): Turn[] {
+    return this.recent(this.turns.filter((turn) => turn.text.trim().length > 0));
+  }
+
+  /** The history plus a new user message that is not stored yet. */
+  historyWith(newUserText: string): Pick<Turn, 'role' | 'text'>[] {
+    return this.recent([...this.history(), { role: 'user', text: newUserText }]);
+  }
+
+  private recent<T extends { text: string }>(turns: T[]): T[] {
+    return keepRecentHistory(
+      turns,
+      this.limits.historyMessages,
+      this.limits.historyChars
+    );
+  }
+}
+
+/** Turns Gemini's transcript pieces into whole turns, as the page does. */
+export class VoiceTranscript {
+  private user: Turn | null = null;
+  private mentor: Turn | null = null;
+  private readonly conversation: Conversation;
+
+  constructor(conversation: Conversation) {
+    this.conversation = conversation;
+  }
+
+  userSaid(chunk: string) {
+    if (this.user) this.user.text += chunk;
+    else this.user = this.conversation.add('user', chunk.trimStart(), 'voice');
+  }
+
+  mentorSaid(chunk: string) {
+    this.user = null;
+    if (this.mentor) this.mentor.text += chunk;
+    else this.mentor = this.conversation.add('model', chunk.trimStart(), 'voice');
+  }
+
+  userTyped(text: string) {
+    this.endTurn();
+    this.conversation.add('user', text, 'text');
+  }
+
+  mentorInterrupted() {
+    this.mentor = null;
+  }
+
+  endTurn() {
+    this.user = null;
+    this.mentor = null;
+  }
+}
+
+export class SessionStore {
+  /** Ordered from least to most recently used. */
+  private readonly sessions = new Map<
+    string,
+    { conversation: Conversation; expiry: NodeJS.Timeout }
+  >();
+  private readonly limits: Limits;
+
+  constructor(limits: Limits) {
+    this.limits = limits;
+  }
+
+  /** The ID is always made here. One supplied by the browser is never adopted. */
+  create(res: Response): Conversation {
+    const id = randomBytes(32).toString('base64url');
+    const conversation = new Conversation(this.limits);
+    this.keep(id, conversation);
+
+    if (this.sessions.size > this.limits.sessionCount) {
+      const [oldest] = this.sessions.keys();
+      this.delete(oldest);
+    }
+
+    // No "Secure" flag: this app uses plain HTTP on localhost only.
+    res.cookie(COOKIE_NAME, id, { httpOnly: true, sameSite: 'strict', path: '/' });
+    return conversation;
+  }
+
+  find(cookieHeader: string | undefined): Conversation | null {
+    const id = readSessionId(cookieHeader);
+    const session = id ? this.sessions.get(id) : undefined;
+    if (!id || !session) return null;
+    this.keep(id, session.conversation);
+    return session.conversation;
+  }
+
+  remove(cookieHeader: string | undefined) {
+    const id = readSessionId(cookieHeader);
+    if (id) this.delete(id);
+  }
+
+  /** Marks a session as just used and restarts its expiry time. */
+  private keep(id: string, conversation: Conversation) {
+    this.delete(id);
+    const expiry = setTimeout(() => this.delete(id), this.limits.sessionIdleMs);
+    expiry.unref();
+    this.sessions.set(id, { conversation, expiry });
+  }
+
+  private delete(id: string) {
+    clearTimeout(this.sessions.get(id)?.expiry);
+    this.sessions.delete(id);
+  }
+}
+
+function readSessionId(cookieHeader: string | undefined): string | undefined {
+  const prefix = `${COOKIE_NAME}=`;
+  return cookieHeader
+    ?.split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(prefix))
+    ?.slice(prefix.length);
+}

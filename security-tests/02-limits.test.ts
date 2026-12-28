@@ -30,14 +30,13 @@ afterEach(() => app.stop());
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const chat = (messages: { role: string; text: string }[]) =>
+const say = (text: string) =>
   request(app.port, {
     method: 'POST',
     path: '/api/chat',
-    headers: { Host: app.host, Origin: app.origin },
-    body: { focusArea: 'general', messages },
+    headers: { Host: app.host, Origin: app.origin, Cookie: app.cookie },
+    body: { focusArea: 'general', text },
   });
-const say = (text: string) => chat([{ role: 'user', text }]);
 
 async function assertStillRunning() {
   const res = await request(app.port, {
@@ -161,32 +160,29 @@ describe('Text rate', () => {
 });
 
 describe('History size', () => {
+  const sentToGemini = () =>
+    app.calls.lastChatContents.map((turn) => turn.parts[0].text);
+
   test('ALLOWS a normal history unchanged', async () => {
     await start();
-    await chat([
-      { role: 'user', text: 'one' },
-      { role: 'model', text: 'two' },
-      { role: 'user', text: 'three' },
-    ]);
-    assert.equal(app.calls.lastChatContents.length, 3);
+    await say('one');
+    await say('two');
+    assert.deepEqual(sentToGemini(), ['one', STUB_REPLY, 'two']);
   });
 
-  test('drops the oldest turns beyond each limit', async () => {
-    await start();
-    const many = Array.from({ length: LIMITS.historyMessages + 5 }, (_, i) => ({
-      role: 'user',
-      text: `turn ${i}`,
-    }));
-    await chat(many);
-    assert.equal(app.calls.lastChatContents.length, LIMITS.historyMessages);
-    assert.equal(app.calls.lastChatContents[0].parts[0].text, 'turn 5');
+  test('drops the oldest turns beyond the number allowed', async () => {
+    await start({ historyMessages: 3 });
+    await say('one');
+    await say('two');
+    await say('three');
+    assert.deepEqual(sentToGemini(), ['two', STUB_REPLY, 'three']);
+  });
 
-    await chat([
-      { role: 'model', text: 'x'.repeat(LIMITS.historyChars) },
-      { role: 'user', text: 'newest' },
-    ]);
-    assert.equal(app.calls.lastChatContents.length, 1);
-    assert.equal(app.calls.lastChatContents[0].parts[0].text, 'newest');
+  test('drops the oldest turns beyond the total length allowed', async () => {
+    await start({ historyChars: 50 });
+    await say('x'.repeat(40));
+    await say('newest');
+    assert.deepEqual(sentToGemini(), [STUB_REPLY, 'newest']);
   });
 });
 
@@ -301,6 +297,7 @@ describe('Browser disconnects', () => {
       headers: {
         Host: app.host,
         Origin: app.origin,
+        Cookie: app.cookie,
         'Content-Type': 'application/json',
       },
     });
@@ -311,7 +308,7 @@ describe('Browser disconnects', () => {
         res.once('data', (chunk) => resolve(String(chunk)));
       })
     );
-    req.end(JSON.stringify({ messages: [{ role: 'user', text: 'hello' }] }));
+    req.end(JSON.stringify({ text: 'hello' }));
     assert.ok((await firstChunk).includes(STUB_REPLY));
     assert.equal(app.calls.chatAborted, 0);
 

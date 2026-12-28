@@ -7,6 +7,7 @@ import {
   MIC_WORKLET_CODE,
 } from '../lib/audioUtils.ts';
 import { liveSocketService } from '../services/liveSocketService.ts';
+import { sessionService } from '../services/sessionService.ts';
 import { useMentorStore } from '../stores/useMentorStore.ts';
 
 export function useLiveMentor() {
@@ -304,6 +305,8 @@ export function useLiveMentor() {
           silentGain.connect(inputCtx.destination);
           scriptNodeRef.current = scriptNode;
         }
+
+        await sessionService.ready();
 
         // The user pressed Stop while the microphone was loading.
         if (inputCtxRef.current !== inputCtx) return;

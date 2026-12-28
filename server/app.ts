@@ -18,16 +18,14 @@ import {
   parseLiveParams,
   verifyLiveClient,
 } from './boundary.ts';
-import { RateLimiter, keepRecentHistory } from './limits.ts';
+import { RateLimiter } from './limits.ts';
 import { buildMentorSystemInstruction } from './mentorPrompt.ts';
 import { BLOCKED_ROUTE_PREFIX, LIMITS, type Limits } from './policy.ts';
+import { SessionStore, VoiceTranscript } from './sessions.ts';
 
 const MINUTE_MS = 60_000;
 
-interface ChatTurnInput {
-  role: 'user' | 'model';
-  text: string;
-}
+const SESSION_ENDED = 'Your session has ended. Press New Session to continue.';
 
 function extractReadableErrorMessage(raw: string): string {
   try {
@@ -81,6 +79,8 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
   const textTooLong = `Message is too long. The limit is ${limits.textChars} characters.`;
   const chatRate = new RateLimiter(limits.chatRequestsPerMinute, MINUTE_MS);
   let activeChats = 0;
+  const sessions = new SessionStore(limits);
+  const sessionRate = new RateLimiter(limits.sessionStartsPerMinute, MINUTE_MS);
 
   const app = express();
   // Must stay first: nothing is parsed or served before this check.
@@ -101,6 +101,21 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     });
   });
 
+  // Both are POST because the boundary always requires an Origin for POST. With
+  // GET, another website could create sessions and push out the real one.
+  app.post(['/api/session', '/api/session/reset'], (req, res) => {
+    if (!sessionRate.tryUse()) {
+      res.status(429).json({
+        error: 'Too many new sessions. Please wait a minute and try again.',
+      });
+      return;
+    }
+    const isReset = req.path.toLowerCase().includes('reset');
+    if (isReset) sessions.remove(req.headers.cookie);
+    const conversation = sessions.find(req.headers.cookie) ?? sessions.create(res);
+    res.json({ messages: conversation.history() });
+  });
+
   app.post('/api/chat', async (req, res) => {
     if (!chatRate.tryUse() || activeChats >= limits.chatConcurrent) {
       res.status(429).json({
@@ -117,26 +132,22 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
       return;
     }
 
-    const body = req.body as {
-      messages?: ChatTurnInput[];
-      focusArea?: string;
-    };
-
-    const messages = Array.isArray(body?.messages) ? body.messages : [];
-    const validMessages = messages.filter(
-      (m) =>
-        m &&
-        (m.role === 'user' || m.role === 'model') &&
-        typeof m.text === 'string' &&
-        m.text.trim().length > 0
-    );
-
-    if (validMessages.length === 0) {
-      res.status(400).json({ error: 'At least one user message is required.' });
+    const conversation = sessions.find(req.headers.cookie);
+    if (!conversation) {
+      res.status(401).json({ error: SESSION_ENDED });
       return;
     }
 
-    if (validMessages[validMessages.length - 1].text.length > limits.textChars) {
+    // Only these two fields are read. Any history in the request is ignored.
+    const body = req.body as { text?: unknown; focusArea?: string };
+    const userText = typeof body?.text === 'string' ? body.text.trim() : '';
+
+    if (!userText) {
+      res.status(400).json({ error: 'A message is required.' });
+      return;
+    }
+
+    if (userText.length > limits.textChars) {
       res.status(400).json({ error: textTooLong });
       return;
     }
@@ -157,12 +168,16 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     res.on('error', () => stop.abort());
     activeChats += 1;
 
+    // Stored together, so a failed request leaves nothing behind and Retry does
+    // not store the same message twice.
+    let reply = '';
+    const storeExchange = () => {
+      conversation.add('user', userText, 'text');
+      if (reply.trim()) conversation.add('model', reply, 'text');
+    };
+
     try {
-      const contents = keepRecentHistory(
-        validMessages,
-        limits.historyMessages,
-        limits.historyChars
-      ).map((m) => ({
+      const contents = conversation.historyWith(userText).map((m) => ({
         role: m.role,
         parts: [{ text: m.text }],
       }));
@@ -201,14 +216,20 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
         stop.signal.throwIfAborted();
         const text = chunk.text;
         if (text) {
+          reply += text;
           res.write(`data: ${JSON.stringify({ text })}\n\n`);
         }
       }
 
+      storeExchange();
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (err) {
-      if (res.destroyed) return; // The browser has gone; nobody to tell.
+      if (res.destroyed) {
+        // The user pressed Stop or left. Keep what they saw; nobody to tell.
+        storeExchange();
+        return;
+      }
       const errorMessage = timedOut
         ? 'The reply took too long and was stopped. Please try again.'
         : formatApiError(err);
@@ -280,6 +301,13 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
       refuse('Too many voice sessions are open. Close one and try again.');
       return;
     }
+
+    const conversation = sessions.find(req.headers.cookie);
+    if (!conversation) {
+      refuse(SESSION_ENDED);
+      return;
+    }
+    const transcript = new VoiceTranscript(conversation);
 
     const liveClient = gemini.getLiveClient();
     if (!liveClient) {
@@ -382,6 +410,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
           } else {
             markActive();
             session.sendRealtimeInput({ text });
+            transcript.userTyped(text);
           }
         }
       } catch {
@@ -413,6 +442,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
             markActive();
 
             if (content.inputTranscription?.text) {
+              transcript.userSaid(content.inputTranscription.text);
               sendToClient({
                 type: 'input_transcript',
                 text: content.inputTranscription.text,
@@ -420,6 +450,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
             }
 
             if (content.outputTranscription?.text) {
+              transcript.mentorSaid(content.outputTranscription.text);
               sendToClient({
                 type: 'output_transcript',
                 text: content.outputTranscription.text,
@@ -436,10 +467,12 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
             }
 
             if (content.interrupted) {
+              transcript.mentorInterrupted();
               sendToClient({ type: 'interrupted' });
             }
 
             if (content.turnComplete) {
+              transcript.endTurn();
               sendToClient({ type: 'turn_complete' });
             }
           },

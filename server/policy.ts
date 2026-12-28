@@ -32,9 +32,15 @@ export const LIMITS = {
   /** Newest typed message, on both the HTTP and voice paths. */
   textChars: 4_000,
 
+  // Conversations held in server memory (Control 4)
+  sessionCount: 20,
+  sessionStartsPerMinute: 30,
+  /** An unused conversation is deleted after this long. */
+  sessionIdleMs: 120 * MINUTE,
+
   // Text chat
-  httpBodyBytes: 1024 * KB,
-  /** Only the most recent history is sent to Gemini. Older turns are dropped. */
+  httpBodyBytes: 128 * KB,
+  /** Only the most recent history is kept and sent. Older turns are dropped. */
   historyMessages: 100,
   historyChars: 100_000,
   chatRequestsPerMinute: 20,

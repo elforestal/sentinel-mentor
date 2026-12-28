@@ -15,11 +15,11 @@ import {
 } from './helpers/harness.ts';
 
 let app: Awaited<ReturnType<typeof startTestServer>>;
-let good: { Host: string; Origin: string };
+let good: { Host: string; Origin: string; Cookie: string };
 
 before(async () => {
   app = await startTestServer();
-  good = { Host: app.host, Origin: app.origin };
+  good = { Host: app.host, Origin: app.origin, Cookie: app.cookie };
 });
 after(() => app.stop());
 beforeEach(() => {
@@ -33,14 +33,14 @@ const chat = (headers: Record<string, string>) =>
     method: 'POST',
     path: '/api/chat',
     headers,
-    body: { focusArea: 'general', messages: [{ role: 'user', text: 'hello' }] },
+    body: { focusArea: 'general', text: 'hello' },
   });
 
 describe('HTTP', () => {
   test('ALLOWS chat from the app on localhost and 127.0.0.1', async () => {
     for (const name of ['localhost', '127.0.0.1']) {
       const host = `${name}:${app.port}`;
-      const res = await chat({ Host: host, Origin: `http://${host}` });
+      const res = await chat({ ...good, Host: host, Origin: `http://${host}` });
       assert.equal(res.status, 200);
       assert.ok(res.body.includes(STUB_REPLY));
     }
@@ -71,7 +71,7 @@ describe('HTTP', () => {
   });
 
   test('BLOCKS chat when only the Origin is missing', async () => {
-    const res = await chat({ Host: app.host });
+    const res = await chat({ Host: app.host, Cookie: app.cookie });
     assert.equal(res.status, 403);
     assert.match(res.body, /origin_missing/);
     assert.equal(app.calls.chat, 0);
@@ -122,7 +122,9 @@ describe('WebSocket', () => {
   });
 
   test('BLOCKS when only the Origin is missing', async () => {
-    const res = await openLive(app.port, { headers: { Host: app.host } });
+    const res = await openLive(app.port, {
+      headers: { Host: app.host, Cookie: app.cookie },
+    });
     assert.equal(res.status, 403);
     assert.match(res.body, /origin_missing/);
     assert.equal(app.calls.liveConnect, 0);

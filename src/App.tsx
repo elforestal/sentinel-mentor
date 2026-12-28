@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { Download, MessageSquare, Mic } from 'lucide-react';
 import { AcousticStage } from './components/AcousticStage.tsx';
 import { ComposerDock } from './components/ComposerDock.tsx';
@@ -12,6 +12,7 @@ import { useChatMutation } from './hooks/useChatMutation.ts';
 import { useHealthQuery } from './hooks/useHealthQuery.ts';
 import { useLiveMentor } from './hooks/useLiveMentor.ts';
 import { exportTranscriptMarkdown } from './lib/exportTranscript.ts';
+import { sessionService } from './services/sessionService.ts';
 import { useMentorStore } from './stores/useMentorStore.ts';
 import {
   FOCUS_AREAS,
@@ -43,6 +44,16 @@ export default function App() {
   const healthQuery = useHealthQuery();
   const chatMutation = useChatMutation();
   const liveMentor = useLiveMentor();
+
+  useEffect(() => {
+    sessionService
+      .ready()
+      .then(({ messages: stored }) =>
+        useMentorStore.getState().restoreMessages(stored)
+      )
+      // Sending a message or starting voice tries again and shows any error.
+      .catch(() => {});
+  }, []);
 
   const isVoiceConnected =
     liveMentor.status === 'listening' ||
@@ -121,12 +132,21 @@ export default function App() {
     void sendMessage(prompt);
   };
 
-  const executeResetSession = () => {
+  const executeResetSession = async () => {
     if (isVoiceConnected) {
       liveMentor.stopSession();
     }
     chatMutation.cancelStream();
-    useMentorStore.getState().resetSession();
+    setResetModalOpen(false);
+    try {
+      await sessionService.reset();
+      useMentorStore.getState().resetSession();
+    } catch {
+      // Keep the transcript on screen, because the server may still hold it.
+      useMentorStore
+        .getState()
+        .setChatError('The conversation could not be cleared. Please try New Session again.');
+    }
   };
 
   const handleRequestNewSession = () => {
@@ -134,7 +154,7 @@ export default function App() {
       setResetModalOpen(true);
       return;
     }
-    executeResetSession();
+    void executeResetSession();
   };
 
   return (
@@ -332,7 +352,7 @@ export default function App() {
         title="Start a fresh mentorship session?"
         description="This will close any active voice connection and clear the current conversation transcript from this workspace."
         confirmLabel="Clear & Start Fresh"
-        onConfirm={executeResetSession}
+        onConfirm={() => void executeResetSession()}
         onCancel={() => setResetModalOpen(false)}
       />
     </div>

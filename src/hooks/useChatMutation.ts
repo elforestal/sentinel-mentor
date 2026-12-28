@@ -2,8 +2,8 @@ import { useCallback, useRef } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { ApiClientError } from '../lib/apiClient.ts';
 import { chatService } from '../services/chatService.ts';
+import { sessionService } from '../services/sessionService.ts';
 import { useMentorStore } from '../stores/useMentorStore.ts';
-import type { ChatTurnInput } from '../types/mentor.ts';
 
 export function useChatMutation() {
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -19,10 +19,6 @@ export function useChatMutation() {
 
       store.setChatError(null, null);
 
-      const historySnapshot: ChatTurnInput[] = store.messages
-        .filter((m) => m.text.trim().length > 0 && !m.error)
-        .map((m) => ({ role: m.role, text: m.text }));
-
       if (!skipUserAppend) {
         store.appendMessage({
           role: 'user',
@@ -30,10 +26,6 @@ export function useChatMutation() {
           modality: 'text',
         });
       }
-
-      const requestMessages: ChatTurnInput[] = skipUserAppend
-        ? historySnapshot
-        : [...historySnapshot, { role: 'user', text: trimmed }];
 
       const assistantId = store.appendMessage({
         role: 'model',
@@ -53,9 +45,10 @@ export function useChatMutation() {
       });
 
       try {
+        await sessionService.ready();
         const { latencyMs } = await chatService.streamMentorReply({
           request: {
-            messages: requestMessages,
+            text: trimmed,
             focusArea: store.focusArea,
           },
           signal: controller.signal,

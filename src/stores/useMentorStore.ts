@@ -4,16 +4,21 @@ import type {
   FocusAreaId,
   InteractionMode,
   LiveSessionStatus,
+  StoredTurn,
   SystemEventEntry,
   SystemEventSeverity,
   VoiceName,
 } from '../types/mentor.ts';
 
-function nowTime(): string {
-  return new Date().toLocaleTimeString([], {
+function formatTime(date: Date): string {
+  return date.toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+function nowTime(): string {
+  return formatTime(new Date());
 }
 
 function nowPreciseTime(): string {
@@ -76,6 +81,7 @@ interface MentorStoreState {
     durationMs?: number;
   }) => void;
   clearEventLog: () => void;
+  restoreMessages: (turns: StoredTurn[]) => void;
   resetSession: () => void;
 }
 
@@ -234,6 +240,20 @@ export const useMentorStore = create<MentorStoreState>((set, get) => ({
   },
 
   clearEventLog: () => set({ eventLog: [] }),
+
+  /** Shows the server's history after a page reload. */
+  restoreMessages: (turns) => {
+    if (get().messages.length > 0) return;
+    set({
+      messages: turns.map(({ role, text, modality, at }) => ({
+        id: makeId(role),
+        role,
+        text,
+        modality,
+        timestamp: formatTime(new Date(at)),
+      })),
+    });
+  },
 
   resetSession: () => {
     set({

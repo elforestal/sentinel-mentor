@@ -41,6 +41,8 @@ export async function startTestServer(
     liveSetup: Promise.resolve(),
     /** Makes the newest voice session send mentor speech to the server. */
     mentorSpeaks: () => {},
+    /** Sends any voice event from the newest session, such as a transcript. */
+    liveEvent: (_serverContent: object) => {},
   };
 
   // STUB: stands in for the Gemini text API.
@@ -73,10 +75,10 @@ export async function startTestServer(
         callbacks: { onmessage: (message: unknown) => void };
       }) => {
         calls.liveConnect += 1;
+        stub.liveEvent = (serverContent) =>
+          options.callbacks.onmessage({ serverContent });
         stub.mentorSpeaks = () =>
-          options.callbacks.onmessage({
-            serverContent: { outputTranscription: { text: STUB_REPLY } },
-          });
+          stub.liveEvent({ outputTranscription: { text: STUB_REPLY } });
         await stub.liveSetup;
         return {
           sendRealtimeInput: (input: unknown) => calls.liveInputs.push(input),
@@ -111,13 +113,21 @@ export async function startTestServer(
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
+  const host = `localhost:${port}`;
+  const origin = `http://${host}`;
 
   return {
     port,
     calls,
     stub,
-    host: `localhost:${port}`,
-    origin: `http://localhost:${port}`,
+    host,
+    origin,
+    /** A real session cookie, so tests of other controls are not blocked. */
+    cookie: await startSession({ port, host, origin }),
+    /** Cuts every open connection, as when a browser tab is closed. */
+    dropConnections: () => {
+      for (const socket of sockets) socket.destroy();
+    },
     stop: async () => {
       const closed = new Promise((resolve) => server.close(resolve));
       for (const socket of sockets) socket.destroy();
@@ -125,6 +135,16 @@ export async function startTestServer(
       await vite?.close();
     },
   };
+}
+
+/** Starts a new session the way the page does. Returns "name=value". */
+export async function startSession(app: { port: number; host: string; origin: string }) {
+  const res = await request(app.port, {
+    method: 'POST',
+    path: '/api/session',
+    headers: { Host: app.host, Origin: app.origin },
+  });
+  return (res.headers['set-cookie']?.[0] ?? '').split(';')[0];
 }
 
 /** Sends exactly these headers. fetch() would not let a test set Host. */
@@ -136,7 +156,7 @@ export function request(
     headers: Record<string, string>;
     body?: unknown;
   }
-): Promise<{ status: number; body: string }> {
+): Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const payload =
       options.body === undefined ? undefined : JSON.stringify(options.body);
@@ -160,7 +180,11 @@ export function request(
       (res) => {
         let body = '';
         res.on('data', (chunk) => (body += chunk));
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body, headers: res.headers })
+        );
+        // The connection was cut before the reply finished.
+        res.on('error', reject);
       }
     );
     req.on('error', reject);
@@ -207,12 +231,17 @@ interface ServerEvent {
   message?: string;
 }
 
-/** A voice connection with a valid Host and Origin that stays open. */
-export async function connectLive(app: { port: number; host: string; origin: string }) {
+/** A voice connection with a valid Host, Origin, and session that stays open. */
+export async function connectLive(app: {
+  port: number;
+  host: string;
+  origin: string;
+  cookie: string;
+}) {
   const events: ServerEvent[] = [];
   const state = { closeCode: null as number | null };
   const ws = new WebSocket(`ws://127.0.0.1:${app.port}/api/live?greet=0`, {
-    headers: { Host: app.host, Origin: app.origin },
+    headers: { Host: app.host, Origin: app.origin, Cookie: app.cookie },
   });
   ws.on('message', (data) => events.push(JSON.parse(data.toString())));
   ws.on('close', (code) => (state.closeCode = code));
