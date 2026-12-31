@@ -85,6 +85,20 @@ export function maskSensitiveText(text: string): string {
     .replace(SSN_PLAIN, SSN);
 }
 
+/**
+ * The kinds of secret that were masked, for the audit log. The page usually
+ * masks first, so this looks for the markers instead of comparing texts. A user
+ * who types a marker is counted too.
+ */
+export function maskedKinds(maskedText: string) {
+  const kinds = [
+    ['api_key_masked', API_KEY],
+    ['password_masked', PASSWORD],
+    ['ssn_masked', SSN],
+  ] as const;
+  return kinds.filter(([, marker]) => maskedText.includes(marker)).map(([kind]) => kind);
+}
+
 /** Keeps the label and separator, whichever of the three forms matched. */
 function maskLabeled(
   _match: string,

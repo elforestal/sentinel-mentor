@@ -37,8 +37,34 @@ The app must not rely on that.
 | 2 | Limits, socket error handling, disconnect cleanup | A1.1 | T2, T3 | Built; automated tests pass. Owner confirmed voice, text, and Stop work and the crash test passes. |
 | 3 | Close the dev port and editor route | CC6.6 | T7 | Built; automated tests pass. Owner confirmed the port and editor checks, and that voice, text, and Stop work with `npm start`. |
 | 4 | Server-held history | CC6.1 | T4 | Built; automated tests pass. Owner confirmed memory, New Session, and the forged history test. |
-| 5 | Data protection: masking and generic errors | C1.1 | T8, T9 | Built; automated tests pass. Owner's manual check pending. |
-| 6 | Audit log and incident response | CC7.2, CC7.3, CC7.4 | T10 | Planned |
+| 5 | Data protection: masking and generic errors | C1.1 | T8, T9 | Built; automated tests pass. Owner confirmed text and voice masking. |
+| 6 | Audit log and incident response | CC7.2, CC7.3, CC7.4 | T10 | Built; automated tests pass. Owner's manual check pending. |
+
+The audit log names these controls `CTRL-1` to `CTRL-6`.
+
+## Audit log
+
+`logs/audit.jsonl`, one JSON line per event. Git ignores the folder.
+
+| Field | Meaning |
+|---|---|
+| `seq`, `time` | Line number and UTC time |
+| `session` | Random reference made for the log. It is not taken from the cookie. `null` if there is no valid session, or the request failed the Host or Origin check |
+| `decision` | `started`, `ended`, `blocked`, `limited`, `masked`, or `incident` |
+| `reason`, `control` | Fixed codes from the table in `server/audit.ts` |
+| `skipped` | Only on summary lines: how many more of this kind were not listed |
+| `prev`, `hash` | Hash of the line before, and of this line (SHA-256) |
+
+**Response to incidents**
+
+- Ten violations in ten minutes close the session, delete its history, and end
+  its voice connection. Violations are refused messages, unreadable or oversized
+  requests, rate limits, and bad voice settings. Requests that fail the Host or
+  Origin check do not count, so another website cannot close the user's session.
+- If the log is changed, removed, or cannot be written while the server runs,
+  new requests are blocked and voice ends until the server is restarted.
+- If the log is already damaged at startup, it is renamed and kept. A new log
+  starts with a `previous_log_damaged` incident.
 
 ## Data flow
 
@@ -163,6 +189,17 @@ Reassess A04 and A07 before hosting the app anywhere other than localhost.
 - **Generic errors** hide the cause from the user too. The server console shows
   only a category and status code, such as `quota (429)`.
 - **Hash-chained logs** kept on the same computer can be fully rewritten by
-  someone with access to it. Stronger evidence needs a copy stored elsewhere.
+  someone with access to it. Lines cut off the end also go unnoticed, unless an
+  earlier hash was noted elsewhere. Stronger evidence needs a copy stored on
+  another system.
+- **The audit log is not complete.** It does not record allowed messages, Gemini
+  errors, secrets that were spoken or that masking missed, or malformed
+  connections that Node refuses before this app sees them. Sessions open when the server
+  stops have no end line; the next `server_started` line marks that point.
+- **Nobody is alerted.** Incidents are written to the log. Someone must read it.
+- **Closing a session is not a ban.** The caller can start a new one. Limits
+  still apply to the whole server.
+- **The log grows without limit** and is never deleted automatically. Decide how
+  long to keep it.
 - **Prompt injection** cannot be fully prevented. A user can still type
   instructions to the mentor. The impact is low because it has no tools.

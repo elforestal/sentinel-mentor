@@ -62,6 +62,13 @@ export const LIMITS = {
   wsMaxPayloadBytes: 32 * KB,
   liveFramesPer10s: 2_000,
   liveBytesPer10s: 900_000,
+
+  // Audit and response (Control 6)
+  /** A session is closed at this many violations within the window. */
+  violationsBeforeClose: 10,
+  violationWindowMs: 10 * MINUTE,
+  /** Lines a minute for one kind of blocked request. The rest are counted. */
+  auditRepeatsPerMinute: 60,
 };
 
 export type Limits = typeof LIMITS;

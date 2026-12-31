@@ -7,7 +7,8 @@
  */
 import { randomBytes } from 'crypto';
 import type { Response } from 'express';
-import { keepRecentHistory } from './limits.ts';
+import type { AuditLog } from './audit.ts';
+import { RateLimiter, keepRecentHistory } from './limits.ts';
 import { maskSensitiveText } from './masking.ts';
 import type { Limits } from './policy.ts';
 
@@ -21,12 +22,32 @@ export interface Turn {
   at: number;
 }
 
+export type SessionEndReason =
+  | 'session_reset'
+  | 'session_expired'
+  | 'session_evicted'
+  | 'session_closed_by_response';
+
 export class Conversation {
+  /** For the audit log. Random and unrelated to the ID in the cookie. */
+  readonly ref = randomBytes(4).toString('hex');
+  /** Stops work that is still running when the session ends. */
+  readonly onEnd = new Set<(reason: SessionEndReason) => void>();
   private turns: Turn[] = [];
   private readonly limits: Limits;
+  private readonly violations: RateLimiter;
 
   constructor(limits: Limits) {
     this.limits = limits;
+    this.violations = new RateLimiter(
+      limits.violationsBeforeClose - 1,
+      limits.violationWindowMs
+    );
+  }
+
+  /** Counts one violation. Returns true when the session must be closed. */
+  addViolation(): boolean {
+    return !this.violations.tryUse();
   }
 
   /** Returns the stored turn, so a voice transcript can grow as it arrives. */
@@ -110,9 +131,11 @@ export class SessionStore {
     { conversation: Conversation; expiry: NodeJS.Timeout }
   >();
   private readonly limits: Limits;
+  private readonly audit: AuditLog;
 
-  constructor(limits: Limits) {
+  constructor(limits: Limits, audit: AuditLog) {
     this.limits = limits;
+    this.audit = audit;
   }
 
   /** The ID is always made here. One supplied by the browser is never adopted. */
@@ -120,10 +143,11 @@ export class SessionStore {
     const id = randomBytes(32).toString('base64url');
     const conversation = new Conversation(this.limits);
     this.keep(id, conversation);
+    this.audit.record('session_started', conversation.ref);
 
     if (this.sessions.size > this.limits.sessionCount) {
       const [oldest] = this.sessions.keys();
-      this.delete(oldest);
+      this.end(oldest, 'session_evicted');
     }
 
     // No "Secure" flag: this app uses plain HTTP on localhost only.
@@ -141,15 +165,35 @@ export class SessionStore {
 
   remove(cookieHeader: string | undefined) {
     const id = readSessionId(cookieHeader);
-    if (id) this.delete(id);
+    if (id) this.end(id, 'session_reset');
+  }
+
+  /** The response to repeated violations. */
+  close(conversation: Conversation) {
+    for (const [id, session] of this.sessions) {
+      if (session.conversation === conversation) {
+        this.end(id, 'session_closed_by_response');
+      }
+    }
   }
 
   /** Marks a session as just used and restarts its expiry time. */
   private keep(id: string, conversation: Conversation) {
     this.delete(id);
-    const expiry = setTimeout(() => this.delete(id), this.limits.sessionIdleMs);
+    const expiry = setTimeout(
+      () => this.end(id, 'session_expired'),
+      this.limits.sessionIdleMs
+    );
     expiry.unref();
     this.sessions.set(id, { conversation, expiry });
+  }
+
+  private end(id: string, reason: SessionEndReason) {
+    const conversation = this.sessions.get(id)?.conversation;
+    if (!conversation) return;
+    this.delete(id);
+    this.audit.record(reason, conversation.ref);
+    for (const stop of [...conversation.onEnd]) stop(reason);
   }
 
   private delete(id: string) {

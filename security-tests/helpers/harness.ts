@@ -2,10 +2,14 @@
  * TEST STUB: a fake Gemini client and a throwaway server on a random port.
  * Nothing here loads .env, holds an API key, or contacts Google.
  */
+import fs from 'node:fs';
 import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { WebSocket } from 'ws';
 import { createSentinelServer, type GeminiClients } from '../../server/app.ts';
+import { AuditLog } from '../../server/audit.ts';
 import { LIMITS, type Limits } from '../../server/policy.ts';
 
 export const STUB_REPLY = 'STUB REPLY (not from Gemini)';
@@ -102,13 +106,20 @@ export async function startTestServer(
     },
   };
 
+  // A real audit log, in a temporary folder instead of the project's logs folder.
+  const auditDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sentinel-audit-test-'));
+  const auditFile = path.join(auditDir, 'audit.jsonl');
+  const allLimits = { ...LIMITS, ...limits };
+  const audit = new AuditLog(auditFile, allLimits.auditRepeatsPerMinute);
+
   const sentinel = createSentinelServer(
     {
       getChatClient: () => stubChat,
       getLiveClient: () => stubLive,
       isConfigured: () => true,
     } as unknown as GeminiClients,
-    { ...LIMITS, ...limits }
+    audit,
+    allLimits
   );
 
   const { server } = sentinel;
@@ -136,15 +147,25 @@ export async function startTestServer(
     origin,
     /** A real session cookie, so tests of other controls are not blocked. */
     cookie: await startSession({ port, host, origin }),
+    audit,
+    auditFile,
+    auditText: () => fs.readFileSync(auditFile, 'utf8'),
     /** Cuts every open connection, as when a browser tab is closed. */
     dropConnections: () => {
       for (const socket of sockets) socket.destroy();
     },
     stop: async () => {
-      const closed = new Promise((resolve) => server.close(resolve));
+      // Voice connections finish closing after their sockets do, and then log
+      // voice_ended. Wait for both, so the log is not deleted before that.
+      const closed = Promise.all([
+        new Promise((resolve) => server.close(resolve)),
+        new Promise((resolve) => sentinel.voiceServer.close(resolve)),
+      ]);
       for (const socket of sockets) socket.destroy();
       await closed;
       await vite?.close();
+      // Only the temporary folder made above.
+      fs.rmSync(auditDir, { recursive: true, force: true });
     },
   };
 }

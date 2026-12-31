@@ -21,3 +21,13 @@ View your app in AI Studio: https://ai.studio/apps/afeaa2e0-7b28-4fbc-b384-31910
 3. Run the app:
    - Normal use: `npm start` (builds the app, then runs it without development tools)
    - Editing the code: `npm run dev`
+
+Run only one copy at a time. Two copies would write to the same audit log, and the
+first would then block new requests.
+
+## Security checks
+
+- Run the security tests: `npm run security:test`
+- Check the audit log for tampering: `npm run audit:verify`
+
+See [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) for the controls and their limits.

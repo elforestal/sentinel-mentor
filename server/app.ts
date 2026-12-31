@@ -18,21 +18,35 @@ import {
   parseLiveParams,
   verifyLiveClient,
 } from './boundary.ts';
+import type { AuditLog, AuditReason } from './audit.ts';
 import {
+  GEMINI_BUSY,
   NO_API_KEY,
   classifyGeminiError,
   describeGeminiError,
   hideErrorDetails,
 } from './errors.ts';
 import { RateLimiter } from './limits.ts';
-import { maskSensitiveText } from './masking.ts';
+import { maskSensitiveText, maskedKinds } from './masking.ts';
 import { buildMentorSystemInstruction } from './mentorPrompt.ts';
 import { BLOCKED_ROUTE_PREFIX, LIMITS, type Limits } from './policy.ts';
-import { SessionStore, VoiceTranscript } from './sessions.ts';
+import {
+  SessionStore,
+  VoiceTranscript,
+  type Conversation,
+  type SessionEndReason,
+} from './sessions.ts';
 
 const MINUTE_MS = 60_000;
 
 const SESSION_ENDED = 'Your session has ended. Press New Session to continue.';
+const SESSION_CLOSED =
+  'This session was closed after repeated blocked requests. Press New Session to continue.';
+const AUDIT_UNAVAILABLE =
+  'The security log is not working, so new requests are blocked. Check the server window.';
+
+const endMessage = (reason: SessionEndReason) =>
+  reason === 'session_closed_by_response' ? SESSION_CLOSED : SESSION_ENDED;
 
 export interface GeminiClients {
   /** Each returns null when no API key is configured. */
@@ -42,24 +56,76 @@ export interface GeminiClients {
 }
 
 /** `limits` is a parameter only so tests can use short times. */
-export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIMITS) {
+export function createSentinelServer(
+  gemini: GeminiClients,
+  audit: AuditLog,
+  limits: Limits = LIMITS
+) {
   const textTooLong = `Message is too long. The limit is ${limits.textChars} characters.`;
   const chatRate = new RateLimiter(limits.chatRequestsPerMinute, MINUTE_MS);
   let activeChats = 0;
-  const sessions = new SessionStore(limits);
+  const sessions = new SessionStore(limits, audit);
   const sessionRate = new RateLimiter(limits.sessionStartsPerMinute, MINUTE_MS);
+
+  /**
+   * Logs a refused request and counts it against its session. Returns true if
+   * that closed the session. Use only after the Origin check. Otherwise a page
+   * on another localhost port could get the user's session closed.
+   */
+  const violation = (reason: AuditReason, conversation: Conversation | null) => {
+    audit.record(reason, conversation?.ref);
+    if (!conversation?.addViolation()) return false;
+    audit.record('repeated_violations', conversation.ref);
+    sessions.close(conversation);
+    return true;
+  };
+  const refuseHttp = (
+    res: express.Response,
+    status: number,
+    message: string,
+    reason: AuditReason,
+    conversation: Conversation | null
+  ) => {
+    const closed = violation(reason, conversation);
+    res.status(closed ? 403 : status).json({ error: closed ? SESSION_CLOSED : message });
+  };
+
+  /** Ends every voice session when the audit log stops working. */
+  const endVoice = new Set<(message: string) => void>();
+  audit.onFailure = () => {
+    for (const end of [...endVoice]) end(AUDIT_UNAVAILABLE);
+  };
 
   const app = express();
   // Must stay first: nothing is parsed or served before this check.
-  app.use(httpBoundary);
+  app.use(httpBoundary((reason) => audit.record(reason)));
+  app.use((_req, res, next) => {
+    if (!audit.isAvailable()) {
+      res.status(503).json({ error: AUDIT_UNAVAILABLE });
+      return;
+    }
+    next();
+  });
   app.use((req, res, next) => {
     if (req.path.toLowerCase().startsWith(BLOCKED_ROUTE_PREFIX)) {
+      audit.record('route_blocked');
       res.status(404).json({ error: 'Not found.' });
       return;
     }
     next();
   });
   app.use(express.json({ limit: limits.httpBodyBytes }));
+  const logUnreadableBody: express.ErrorRequestHandler = (err, req, _res, next) => {
+    // "request.aborted" only means the browser left while sending.
+    if (err?.type !== 'request.aborted') {
+      violation(
+        err?.status === 413 ? 'request_too_large' : 'request_unreadable',
+        req.method === 'POST' ? sessions.find(req.headers.cookie) : null
+      );
+    }
+    next(err);
+  };
+  app.use(logUnreadableBody);
   // Catches unreadable request bodies. server.ts adds it again after its routes.
   app.use(hideErrorDetails);
 
@@ -74,22 +140,36 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
   // GET, another website could create sessions and push out the real one.
   app.post(['/api/session', '/api/session/reset'], (req, res) => {
     if (!sessionRate.tryUse()) {
-      res.status(429).json({
-        error: 'Too many new sessions. Please wait a minute and try again.',
-      });
+      refuseHttp(
+        res,
+        429,
+        'Too many new sessions. Please wait a minute and try again.',
+        'session_rate_limit',
+        sessions.find(req.headers.cookie)
+      );
       return;
     }
     const isReset = req.path.toLowerCase().includes('reset');
     if (isReset) sessions.remove(req.headers.cookie);
     const conversation = sessions.find(req.headers.cookie) ?? sessions.create(res);
+    if (audit.failed) {
+      res.status(503).json({ error: AUDIT_UNAVAILABLE });
+      return;
+    }
     res.json({ messages: conversation.history() });
   });
 
   app.post('/api/chat', async (req, res) => {
-    if (!chatRate.tryUse() || activeChats >= limits.chatConcurrent) {
-      res.status(429).json({
-        error: 'Too many messages. Please wait a minute and try again.',
-      });
+    const conversation = sessions.find(req.headers.cookie);
+    const withinRate = chatRate.tryUse();
+    if (!withinRate || activeChats >= limits.chatConcurrent) {
+      refuseHttp(
+        res,
+        429,
+        'Too many messages. Please wait a minute and try again.',
+        withinRate ? 'chat_concurrent_limit' : 'chat_rate_limit',
+        conversation
+      );
       return;
     }
 
@@ -99,9 +179,8 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
       return;
     }
 
-    const conversation = sessions.find(req.headers.cookie);
     if (!conversation) {
-      res.status(401).json({ error: SESSION_ENDED });
+      refuseHttp(res, 401, SESSION_ENDED, 'session_invalid', null);
       return;
     }
 
@@ -115,12 +194,17 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     }
 
     if (typedText.length > limits.textChars) {
-      res.status(400).json({ error: textTooLong });
+      refuseHttp(res, 400, textTooLong, 'message_too_long', conversation);
       return;
     }
 
     // Only the masked text is used from here on.
     const userText = maskSensitiveText(typedText);
+    for (const kind of maskedKinds(userText)) audit.record(kind, conversation.ref);
+    if (audit.failed) {
+      res.status(503).json({ error: AUDIT_UNAVAILABLE });
+      return;
+    }
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -129,11 +213,21 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     // Stops our side of the Gemini request when the browser leaves or time runs
     // out. Google may still finish the reply and bill for it.
     const stop = new AbortController();
-    let timedOut = false;
+    /** Set when this server stops the reply, and shown to the user. */
+    let stopMessage: string | null = null;
+    let geminiWasBusy = false;
     const timer = setTimeout(() => {
-      timedOut = true;
+      stopMessage = geminiWasBusy
+        ? GEMINI_BUSY
+        : 'The reply took too long and was stopped. Please try again.';
+      audit.record('chat_time_limit', conversation.ref);
       stop.abort();
     }, limits.chatMaxMs);
+    const onSessionEnd = (reason: SessionEndReason) => {
+      stopMessage = endMessage(reason);
+      stop.abort();
+    };
+    conversation.onEnd.add(onSessionEnd);
     res.on('close', () => stop.abort());
     res.on('error', () => stop.abort());
     activeChats += 1;
@@ -173,6 +267,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
         stream = await openStream();
       } catch (firstErr) {
         if (classifyGeminiError(firstErr) === 'busy') {
+          geminiWasBusy = true;
           await new Promise((resolve) => setTimeout(resolve, 900));
           stop.signal.throwIfAborted();
           stream = await openStream();
@@ -199,22 +294,32 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
         storeExchange();
         return;
       }
-      const errorMessage = timedOut
-        ? 'The reply took too long and was stopped. Please try again.'
-        : describeGeminiError(err);
+      const errorMessage = stopMessage ?? describeGeminiError(err);
       res.write(`data: ${JSON.stringify({ error: errorMessage })}\n\n`);
       res.end();
     } finally {
       clearTimeout(timer);
+      conversation.onEnd.delete(onSessionEnd);
       activeChats -= 1;
     }
   });
 
   const server = http.createServer(app);
 
+  const verifyBoundary = verifyLiveClient((reason, req) => {
+    // Only this one is found after the Origin check, so only this one counts.
+    if (reason === 'focus_area_not_allowed') {
+      violation(reason, sessions.find(req.headers.cookie));
+    } else {
+      audit.record(reason);
+    }
+  });
   const wss = new WebSocketServer({
     noServer: true,
-    verifyClient: verifyLiveClient,
+    verifyClient: (info, done) => {
+      if (audit.isAvailable()) verifyBoundary(info, done);
+      else done(false, 503, 'audit_log_unavailable');
+    },
     maxPayload: limits.wsMaxPayloadBytes,
   });
 
@@ -235,11 +340,14 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     const isHotReload = ['vite-hmr', 'vite-ping'].includes(
       req.headers['sec-websocket-protocol'] ?? ''
     );
-    if (checkBoundary(req, true)) {
+    const blocked = checkBoundary(req, true);
+    if (blocked) {
+      audit.record(blocked);
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     } else if (hotReload && isHotReload && req.url?.split('?')[0] === '/') {
       hotReload.emit('upgrade', req, socket, head);
     } else {
+      audit.record('websocket_path_not_allowed');
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
     }
   });
@@ -250,30 +358,41 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
   wss.on('connection', async (clientWs, req) => {
     // Must stay first. Without a listener, one oversized message would crash
     // the whole server. ws then closes the socket, which runs teardown below.
-    clientWs.on('error', () => {});
+    clientWs.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+        violation('voice_message_too_large', conversation);
+      }
+    });
+    const conversation = sessions.find(req.headers.cookie);
 
     const sendToClient = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(JSON.stringify(payload));
       }
     };
-    const refuse = (message: string) => {
-      sendToClient({ type: 'error', message });
+    const refuse = (message: string, reason?: AuditReason) => {
+      const closed = reason ? violation(reason, conversation) : false;
+      sendToClient({ type: 'error', message: closed ? SESSION_CLOSED : message });
       clientWs.close();
     };
 
     if (!liveStartRate.tryUse()) {
-      refuse('Too many voice sessions started. Please wait a minute and try again.');
+      refuse(
+        'Too many voice sessions started. Please wait a minute and try again.',
+        'voice_start_rate_limit'
+      );
       return;
     }
     if (activeLiveSessions >= limits.liveConcurrent) {
-      refuse('Too many voice sessions are open. Close one and try again.');
+      refuse(
+        'Too many voice sessions are open. Close one and try again.',
+        'voice_concurrent_limit'
+      );
       return;
     }
 
-    const conversation = sessions.find(req.headers.cookie);
     if (!conversation) {
-      refuse(SESSION_ENDED);
+      refuse(SESSION_ENDED, 'session_invalid');
       return;
     }
     const transcript = new VoiceTranscript(conversation);
@@ -292,6 +411,12 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
     }
     const { voiceName, focusArea, autoGreet } = params;
 
+    audit.record('voice_started', conversation.ref);
+    if (audit.failed) {
+      refuse(AUDIT_UNAVAILABLE);
+      return;
+    }
+
     let session: Awaited<ReturnType<typeof liveClient.live.connect>> | null = null;
     let isClosing = false;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -308,33 +433,56 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
       clearTimeout(setupTimer);
       clearTimeout(sessionTimer);
       clearTimeout(idleTimer);
+      endVoice.delete(endSession);
+      conversation.onEnd.delete(onSessionEnd);
       try {
         session?.close();
       } catch {
         // Ignore close errors
       }
       session = null;
+      audit.record('voice_ended', conversation.ref);
     };
     const endSession = (message: string) => {
       sendToClient({ type: 'error', message });
       teardown();
       clientWs.close();
     };
+    /** Ends the session because a limit was reached in normal use. */
+    const endAtLimit = (reason: AuditReason, message: string) => {
+      audit.record(reason, conversation.ref);
+      endSession(message);
+    };
+    const onSessionEnd = (reason: SessionEndReason) => endSession(endMessage(reason));
+    endVoice.add(endSession);
+    conversation.onEnd.add(onSessionEnd);
     const markActive = () => {
       if (isClosing) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(
-        () => endSession('Voice session ended because it was idle. Start again to continue.'),
+        () =>
+          endAtLimit(
+            'voice_idle_limit',
+            'Voice session ended because it was idle. Start again to continue.'
+          ),
         limits.liveIdleMs
       );
     };
 
     const setupTimer = setTimeout(
-      () => endSession('The voice mentor took too long to connect. Please try again.'),
+      () =>
+        endAtLimit(
+          'voice_setup_time_limit',
+          'The voice mentor took too long to connect. Please try again.'
+        ),
       limits.liveSetupMs
     );
     const sessionTimer = setTimeout(
-      () => endSession('Voice session reached its time limit. Start again to continue.'),
+      () =>
+        endAtLimit(
+          'voice_session_time_limit',
+          'Voice session reached its time limit. Start again to continue.'
+        ),
       limits.liveSessionMs
     );
 
@@ -344,6 +492,7 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
       if (isClosing) return;
       const raw = rawData.toString();
       if (!frameRate.tryUse() || !byteRate.tryUse(raw.length)) {
+        violation('voice_data_limit', conversation);
         endSession('Voice session ended because too much data was sent.');
         return;
       }
@@ -370,8 +519,10 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
               message: 'Message not sent. The voice mentor is still connecting.',
             });
           } else if (text.length > limits.textChars) {
+            violation('message_too_long', conversation);
             sendToClient({ type: 'rejected', message: textTooLong });
           } else if (!textRate.tryUse()) {
+            violation('voice_text_rate_limit', conversation);
             sendToClient({
               type: 'rejected',
               message: 'Message not sent. Please wait a minute and try again.',
@@ -379,6 +530,11 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
           } else {
             markActive();
             const maskedText = maskSensitiveText(text);
+            for (const kind of maskedKinds(maskedText)) {
+              audit.record(kind, conversation.ref);
+            }
+            // If the log stopped working, this ends the session, so nothing is sent.
+            if (!audit.isAvailable()) return;
             session.sendRealtimeInput({ text: maskedText });
             transcript.userTyped(maskedText);
           }
@@ -486,6 +642,8 @@ export function createSentinelServer(gemini: GeminiClients, limits: Limits = LIM
   return {
     app,
     server,
+    /** server.close() does not wait for voice connections. Closing this does. */
+    voiceServer: wss,
     setHotReload: (relay: http.Server) => {
       hotReload = relay;
     },

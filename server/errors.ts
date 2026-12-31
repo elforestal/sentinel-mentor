@@ -14,6 +14,8 @@ const GEMINI_MESSAGES = {
   other: 'The mentor could not reply. Please try again.',
 };
 
+export const GEMINI_BUSY = GEMINI_MESSAGES.busy;
+
 export type GeminiProblem = keyof typeof GEMINI_MESSAGES;
 
 /** Reads the whole error, because Google puts its codes outside the message. */

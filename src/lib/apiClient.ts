@@ -113,11 +113,11 @@ export async function streamSseEvents<TEvent>(
   options: {
     body: unknown;
     signal?: AbortSignal;
-    timeoutMs?: number;
+    timeoutMs: number;
     onEvent: (event: TEvent) => void;
   }
 ): Promise<{ latencyMs: number }> {
-  const { body, signal, timeoutMs = 45000, onEvent } = options;
+  const { body, signal, timeoutMs, onEvent } = options;
   const merged = mergeAbortSignals(signal, timeoutMs);
   const startedAt = performance.now();
 

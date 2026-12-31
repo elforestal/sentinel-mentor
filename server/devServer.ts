@@ -15,7 +15,22 @@ export async function addDevServer(
 ) {
   const relay = http.createServer();
   const vite = await createViteServer({
-    server: { middlewareMode: true, ws: { server: relay } },
+    server: {
+      middlewareMode: true,
+      ws: { server: relay },
+      fs: {
+        // Setting this replaces Vite's own list, so that list is repeated here.
+        deny: [
+          '.env',
+          '.env.*',
+          '*.{crt,pem,key,p12,pfx,cer,der}',
+          '.npmrc',
+          '.yarnrc.yml',
+          '**/.git/**',
+          '**/logs/**', // the audit log (Control 6)
+        ],
+      },
+    },
     appType: 'spa',
   });
   sentinel.setHotReload(relay);

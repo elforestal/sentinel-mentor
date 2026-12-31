@@ -5,8 +5,9 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createSentinelServer } from './server/app.ts';
+import { AUDIT_LOG_FILE, AuditLog } from './server/audit.ts';
 import { hideErrorDetails } from './server/errors.ts';
-import { BIND_ADDRESS } from './server/policy.ts';
+import { BIND_ADDRESS, LIMITS } from './server/policy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,11 +42,15 @@ const ai = createGeminiClient();
 const liveAi = createGeminiClient('v1beta');
 
 async function startServer() {
-  const sentinel = createSentinelServer({
-    getChatClient: () => ai ?? createGeminiClient(),
-    getLiveClient: () => liveAi ?? createGeminiClient('v1beta'),
-    isConfigured: () => Boolean(process.env.GEMINI_API_KEY),
-  });
+  const audit = new AuditLog(AUDIT_LOG_FILE, LIMITS.auditRepeatsPerMinute);
+  const sentinel = createSentinelServer(
+    {
+      getChatClient: () => ai ?? createGeminiClient(),
+      getLiveClient: () => liveAi ?? createGeminiClient('v1beta'),
+      isConfigured: () => Boolean(process.env.GEMINI_API_KEY),
+    },
+    audit
+  );
   const { app, server } = sentinel;
 
   if (IS_DEV) {
@@ -66,6 +71,9 @@ async function startServer() {
   app.use(hideErrorDetails);
 
   server.listen(PORT, BIND_ADDRESS, () => {
+    // Only after the port is ours. A second copy that fails to start must not
+    // write to the log of the one already running.
+    audit.record('server_started');
     console.log(`Sentinel Mentor server listening on http://localhost:${PORT}`);
   });
 }

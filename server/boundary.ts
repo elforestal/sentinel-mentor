@@ -22,6 +22,9 @@ const METHODS_WITHOUT_REQUIRED_ORIGIN = new Set(['GET', 'HEAD']);
 
 type BoundaryReason = 'host_not_allowed' | 'origin_missing' | 'origin_not_allowed';
 
+/** Told about every refusal, so it can be logged. */
+type ReportBlocked<Reason> = (reason: Reason, req: IncomingMessage) => void;
+
 /** Returns why a request must be refused, or null if it may continue. */
 export function checkBoundary(
   req: IncomingMessage,
@@ -40,15 +43,18 @@ export function checkBoundary(
  * Browsers leave Origin off ordinary page loads and same-site GETs, so a
  * missing Origin is refused only for other methods. A wrong one always is.
  */
-export const httpBoundary: RequestHandler = (req, res, next) => {
-  const originRequired = !METHODS_WITHOUT_REQUIRED_ORIGIN.has(req.method);
-  const reason = checkBoundary(req, originRequired);
-  if (reason) {
-    res.status(403).json({ error: 'Request blocked.', reason });
-    return;
-  }
-  next();
-};
+export function httpBoundary(report: ReportBlocked<BoundaryReason>): RequestHandler {
+  return (req, res, next) => {
+    const originRequired = !METHODS_WITHOUT_REQUIRED_ORIGIN.has(req.method);
+    const reason = checkBoundary(req, originRequired);
+    if (reason) {
+      report(reason, req);
+      res.status(403).json({ error: 'Request blocked.', reason });
+      return;
+    }
+    next();
+  };
+}
 
 export interface LiveParams {
   voiceName: string;
@@ -76,15 +82,21 @@ export function parseLiveParams(requestUrl: string | undefined): LiveParams | nu
 }
 
 /** Runs before the WebSocket is accepted, so a refused caller never connects. */
-export const verifyLiveClient: VerifyClientCallbackAsync = ({ req }, done) => {
-  const reason = checkBoundary(req, true);
-  if (reason) {
-    done(false, 403, reason);
-    return;
-  }
-  if (!parseLiveParams(req.url)) {
-    done(false, 400, 'focus_area_not_allowed');
-    return;
-  }
-  done(true);
-};
+export function verifyLiveClient(
+  report: ReportBlocked<BoundaryReason | 'focus_area_not_allowed'>
+): VerifyClientCallbackAsync {
+  return ({ req }, done) => {
+    const reason = checkBoundary(req, true);
+    if (reason) {
+      report(reason, req);
+      done(false, 403, reason);
+      return;
+    }
+    if (!parseLiveParams(req.url)) {
+      report('focus_area_not_allowed', req);
+      done(false, 400, 'focus_area_not_allowed');
+      return;
+    }
+    done(true);
+  };
+}
