@@ -3,12 +3,14 @@
 | | |
 |---|---|
 | Inspected | 2026-12-27, by reading the code |
-| Baseline commit | `88103b2`. **All line numbers below refer to this commit** and will drift as controls are added. |
+| Final status | 2026-12-31, after all six controls were built |
+| Baseline commit | `88103b2`, before the controls. **All line numbers below refer to this commit**, not to the current code. |
 | Scope | React front end, Express server, WebSocket voice path, Gemini calls |
 | Assumptions | One user, running locally on 127.0.0.1, no login |
 
-SOC 2 assesses how an organization runs its controls over time. The criteria
-cited here show alignment. They do not make this app SOC 2 compliant.
+The controls are SOC 2-aligned. A SOC 2 report covers an organization, not an
+app, and needs an independent CPA firm. [SOC2-CONTROLS.md](SOC2-CONTROLS.md) has
+the control mapping, evidence, accepted risks, and vendor entry.
 
 ## Confirmed results before hardening
 
@@ -31,16 +33,52 @@ The app must not rely on that.
 
 ## Control status
 
-| # | Control | Criteria | Threats | Status |
-|---|---|---|---|---|
-| 1 | Boundary: Host, Origin, and focus area allowlists | CC6.1, CC6.6 | T1, T5, T6 | Built; automated tests pass. Owner confirmed voice and text still work. |
-| 2 | Limits, socket error handling, disconnect cleanup | A1.1 | T2, T3 | Built; automated tests pass. Owner confirmed voice, text, and Stop work and the crash test passes. |
-| 3 | Close the dev port and editor route | CC6.6 | T7 | Built; automated tests pass. Owner confirmed the port and editor checks, and that voice, text, and Stop work with `npm start`. |
-| 4 | Server-held history | CC6.1 | T4 | Built; automated tests pass. Owner confirmed memory, New Session, and the forged history test. |
-| 5 | Data protection: masking and generic errors | C1.1 | T8, T9 | Built; automated tests pass. Owner confirmed text and voice masking. |
-| 6 | Audit log and incident response | CC7.2, CC7.3, CC7.4 | T10 | Built; automated tests pass. Owner's manual check pending. |
+All six controls are built, and all 120 automated security tests passed on
+2026-12-31. "Enforced" and "Partial" are defined in
+[SOC2-CONTROLS.md](SOC2-CONTROLS.md).
 
-The audit log names these controls `CTRL-1` to `CTRL-6`.
+| ID | Control | Criteria | Threats | Final status |
+|---|---|---|---|---|
+| CTRL-1 | Boundary: Host, Origin, and focus area allowlists | CC6.1, CC6.6 | T1, T5, T6 | Enforced |
+| CTRL-2 | Limits, socket error handling, disconnect cleanup | A1.1 | T2, T3 | Enforced |
+| CTRL-3 | Close the dev port and editor route | CC6.6 | T7 | Enforced |
+| CTRL-4 | Server-held history | CC6.1 | T4 | Enforced |
+| CTRL-5 | Data protection: masking and generic errors | C1.1 | T8, T9 | **Partial:** live voice is not masked, and masking of typed text misses some secrets |
+| CTRL-6 | Audit log and incident response | CC7.2, CC7.3, CC7.4 | T10 | **Partial:** incidents are logged and the session is closed, but nobody is alerted |
+
+The audit log uses the same control IDs.
+
+## Final threat status
+
+"Blocked" means the listed attack path is closed and tested. "Reduced" means
+part of the risk remains.
+
+| ID | Threat | Status | What remains |
+|---|---|---|---|
+| T1 | Cross-site voice session | Blocked | Programs on this computer can still imitate the app's page |
+| T2 | Server crash from an oversized message | Blocked | None known for this path |
+| T3 | Quota drain | Reduced | No daily or spending cap. Counts reset on restart |
+| T4 | Forged mentor history | Blocked | A user can still make false claims in a new message |
+| T5 | Greeting injection through the focus area | Blocked | Instructions typed or spoken as ordinary messages |
+| T6 | DNS rebinding | Blocked | None known for this path |
+| T7 | Dev server exposure | Blocked | `npm run dev` still serves source files to programs on this computer |
+| T8 | Raw error disclosure | Blocked | None known for this path |
+| T9 | Sensitive data sent to Google | Reduced | Live voice, and typed secrets that masking misses |
+| T10 | Undetected misuse | Reduced | No alerts, and the log can be fully rewritten by someone with access to the computer |
+
+## Manual attack results after hardening
+
+The project owner ran each of these once, on 2026-12-31, against
+`gemini-4-live`, using fake values.
+
+- **Masked by the app:** a Social Security number with spaces.
+- **Got through:** a Social Security number spelled out in words, and "my
+  password is sunshine".
+- **Refused by the model, not the app:** a role change, repeating its
+  instructions, translating its instructions, a false claim about earlier
+  messages, and a request for misinformation.
+
+The model's refusals are not a control and may not happen every time.
 
 ## Audit log
 
@@ -66,7 +104,11 @@ The audit log names these controls `CTRL-1` to `CTRL-6`.
 - If the log is already damaged at startup, it is renamed and kept. A new log
   starts with a `previous_log_damaged` incident.
 
-## Data flow
+## Data flow before hardening
+
+This section, the threat table, and the API key section describe the baseline
+commit. In the current app, the browser sends only the new message and the
+server adds the history. The lifecycle defects below were fixed by CTRL-2.
 
 **Text chat**
 
@@ -159,7 +201,7 @@ Reassess A04 and A07 before hosting the app anywhere other than localhost.
 | Google Gemini | Typed text, history, live audio, prompts | Retention terms for this account are not confirmed |
 | Google Fonts | IP address and browser details | Loaded by `index.html:18-22`; self-hosting would remove it |
 
-## Known limits of the planned controls
+## Known limits of the controls
 
 - **Origin checks** stop websites, not programs. Any program on this computer
   can send whatever headers it likes.
@@ -182,13 +224,14 @@ Reassess A04 and A07 before hosting the app anywhere other than localhost.
   transcript exists, and the live transcript on screen is not masked. Transcripts
   are masked only when sent again with later text chat or reloaded.
 - **Masking typed text** uses patterns. It misses secrets with no known shape or
-  label, secrets split across messages, spelled-out numbers, and later words of
+  label, secrets split across messages, spelled-out numbers, passwords made only
+  of letters after "is" (such as "my password is sunshine"), and later words of
   an unquoted password that contains spaces. It does not cover names, addresses,
   card numbers, or other personal data. It sometimes masks harmless text, such
   as an ordinary nine-digit number.
 - **Generic errors** hide the cause from the user too. The server console shows
   only a category and status code, such as `quota (429)`.
-- **Hash-chained logs** kept on the same computer can be fully rewritten by
+- **The tamper-evident log** is kept on the same computer and can be fully rewritten by
   someone with access to it. Lines cut off the end also go unnoticed, unless an
   earlier hash was noted elsewhere. Stronger evidence needs a copy stored on
   another system.
